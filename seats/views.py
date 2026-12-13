@@ -21,6 +21,7 @@ from .arrangement_preferences import (
     preferences_enabled,
     save_preferences,
 )
+from .seat_assignment import match_constrained_seats
 from .seat_rotation import ROTATION_HISTORY_LIMIT, RotationContext, optimize_positions
 from .subject_champion import (
     champion_message,
@@ -37,7 +38,7 @@ import base64
 import hashlib
 import desktop_runtime
 import copy
-from app_paths import PROJECT_ROOT, backups_directory, temp_directory, user_plugins_directory
+from app_paths import PROJECT_ROOT, backups_directory, is_frozen, temp_directory, user_plugins_directory
 from plugin_core import PluginPackageError, PluginPackageManager, fetch_marketplace_index
 from plugin_core.manifest import version_matches
 from .models import (
@@ -149,6 +150,7 @@ from .cloud import (
 )
 from .cloud_delta import DELTA_PROTOCOL, apply_commit_chain, build_delta, snapshot_hash
 from .data_sharing import (
+    usage_exception_code,
     get_data_sharing_config,
     get_data_sharing_enabled,
     set_data_sharing_enabled,
@@ -9525,12 +9527,13 @@ def shift_layout_options_page(request, pk):
 
 
 def _ensure_temp_import_dir():
-    if os.path.abspath(str(settings.BASE_DIR)) != os.path.abspath(str(PROJECT_ROOT)):
+    # macOS 的 config 链接到只读 Resources，打包后 BASE_DIR 与 Frameworks 不同属正常情况。
+    if not is_frozen() and os.path.abspath(str(settings.BASE_DIR)) != os.path.abspath(str(PROJECT_ROOT)):
         # Django tests and isolated embedders may intentionally override BASE_DIR.
         temp_dir = os.path.join(settings.BASE_DIR, 'temp_imports')
     else:
         temp_dir = str(temp_directory() / 'imports')
-    os.makedirs(temp_dir, exist_ok=True)
+    os.makedirs(temp_dir, mode=0o700, exist_ok=True)
     return temp_dir
 
 
@@ -9925,6 +9928,12 @@ def _apply_layout_excel_import(classroom, temp_path, start_row, end_row, options
     return row_count * col_count, imported_student_count
 
 
+def _json_failure(request, code, message, *, status=400, exception=None):
+    # 用户可见的详细提示只保留在本地，统计仅记录预定义错误码。
+    request._usage_error_code = usage_exception_code(exception) or code
+    return JsonResponse({'status': 'error', 'message': message}, status=status)
+
+
 def import_layout_excel(request, pk):
     classroom = get_object_or_404(Classroom, pk=pk)
     if request.method != 'POST':
@@ -9944,7 +9953,7 @@ def import_layout_excel(request, pk):
     if action == 'upload':
         excel_file = request.FILES.get('layout_excel_file')
         if not excel_file:
-            return JsonResponse({'status': 'error', 'message': '请先选择 Excel 座位表文件'}, status=400)
+            return _json_failure(request, 'excel_missing_file', '请先选择 Excel 座位表文件')
         suffix = os.path.splitext(excel_file.name)[1].lower() or '.xlsx'
         file_id, temp_path = _save_uploaded_temp_file(excel_file, suffix)
         try:
@@ -9984,11 +9993,11 @@ def import_layout_excel(request, pk):
         except Exception as e:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
-            return JsonResponse({'status': 'error', 'message': f'解析失败：{e}'}, status=400)
+            return _json_failure(request, 'excel_parse_failed', f'解析失败：{e}', exception=e)
 
     file_id = request.POST.get('file_id', '').strip()
     if not file_id:
-        return JsonResponse({'status': 'error', 'message': '缺少文件标识，请重新上传'}, status=400)
+        return _json_failure(request, 'excel_missing_file_id', '缺少文件标识，请重新上传')
     temp_path = None
     for ext in ('.xlsx', '.xlsm', '.xls', ''):
         candidate = os.path.join(_ensure_temp_import_dir(), f'{file_id}{ext}')
@@ -9996,7 +10005,7 @@ def import_layout_excel(request, pk):
             temp_path = candidate
             break
     if not temp_path:
-        return JsonResponse({'status': 'error', 'message': '临时文件已过期，请重新上传'}, status=400)
+        return _json_failure(request, 'excel_temp_file_missing', '临时文件已过期，请重新上传')
 
     start_row = request.POST.get('start_row')
     end_row = request.POST.get('end_row')
@@ -10010,7 +10019,7 @@ def import_layout_excel(request, pk):
                 **preview
             })
         except Exception as e:
-            return JsonResponse({'status': 'error', 'message': f'预览失败：{e}'}, status=400)
+            return _json_failure(request, 'excel_preview_failed', f'预览失败：{e}', exception=e)
 
     if action == 'confirm':
         options['replace_students'] = _parse_bool(request.POST.get('replace_students'))
@@ -10041,9 +10050,9 @@ def import_layout_excel(request, pk):
                 'message': f'导入完成：共处理 {imported_cells} 个网格，新建学生 {created_students} 人'
             })
         except Exception as e:
-            return JsonResponse({'status': 'error', 'message': f'导入失败：{e}'}, status=400)
+            return _json_failure(request, 'excel_confirm_failed', f'导入失败：{e}', exception=e)
 
-    return JsonResponse({'status': 'error', 'message': '未知操作'}, status=400)
+    return _json_failure(request, 'excel_invalid_action', '未知操作')
 
 
 def import_layout_excel_options_page(request, pk):
@@ -10282,7 +10291,7 @@ def import_students(request, pk):
 
     action = request.POST.get('action', 'upload')
     if action not in {'upload', 'preview', 'confirm', 'discard'}:
-        return JsonResponse({'status': 'error', 'message': '未知操作'}, status=400)
+        return _json_failure(request, 'excel_invalid_action', '未知操作')
 
     if action == 'discard':
         temp_path = _student_import_temp_path(request.POST.get('file_id'))
@@ -10293,15 +10302,15 @@ def import_students(request, pk):
     try:
         pd_module = _require_pandas()
     except RuntimeError as e:
-        return JsonResponse({'status': 'error', 'message': str(e)}, status=500)
+        return _json_failure(request, 'excel_reader_unavailable', str(e), status=500, exception=e)
 
     if action == 'upload':
         excel_file = request.FILES.get('excel_file')
         if not excel_file:
-            return JsonResponse({'status': 'error', 'message': '请先选择 Excel 文件'}, status=400)
+            return _json_failure(request, 'excel_missing_file', '请先选择 Excel 文件')
         suffix = os.path.splitext(excel_file.name)[1].lower()
         if suffix not in STUDENT_IMPORT_SUFFIXES:
-            return JsonResponse({'status': 'error', 'message': '仅支持 .xlsx、.xls、.xlsm 文件'}, status=400)
+            return _json_failure(request, 'excel_unsupported_format', '仅支持 .xlsx、.xls、.xlsm 文件')
 
         file_id, temp_path = _save_uploaded_temp_file(excel_file, suffix)
         try:
@@ -10314,12 +10323,12 @@ def import_students(request, pk):
         except Exception as e:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
-            return JsonResponse({'status': 'error', 'message': f'解析失败：{e}'}, status=400)
+            return _json_failure(request, 'excel_parse_failed', f'解析失败：{e}', exception=e)
 
     file_id = request.POST.get('file_id')
     temp_path = _student_import_temp_path(file_id)
     if not temp_path:
-        return JsonResponse({'status': 'error', 'message': '临时文件已过期，请重新上传'}, status=400)
+        return _json_failure(request, 'excel_temp_file_missing', '临时文件已过期，请重新上传')
 
     sheet_name = str(request.POST.get('sheet_name', '')).strip() or None
     if action == 'preview':
@@ -10331,7 +10340,7 @@ def import_students(request, pk):
             )
             return JsonResponse({**preview, 'file_id': str(file_id)})
         except Exception as e:
-            return JsonResponse({'status': 'error', 'message': f'解析失败：{e}'}, status=400)
+            return _json_failure(request, 'excel_preview_failed', f'解析失败：{e}', exception=e)
 
     clear_existing = request.POST.get('clear_existing') == 'true'
     import_mode = _resolve_student_import_mode(request.POST.get('import_mode'), clear_existing)
@@ -10405,7 +10414,7 @@ def import_students(request, pk):
         )
         return JsonResponse({'status': 'success', 'message': _format_import_result_message(result)})
     except Exception as e:
-        return JsonResponse({'status': 'error', 'message': str(e)}, status=400)
+        return _json_failure(request, 'excel_confirm_failed', str(e), exception=e)
 
 
 def import_students_options_page(request, pk):
@@ -10740,7 +10749,7 @@ def import_classroom_group_students(request, pk):
 
     action = request.POST.get('action', 'upload')
     if action not in {'upload', 'preview', 'confirm', 'discard'}:
-        return JsonResponse({'status': 'error', 'message': '未知操作'}, status=400)
+        return _json_failure(request, 'excel_invalid_action', '未知操作')
     if action == 'discard':
         temp_path = _student_import_temp_path(request.POST.get('file_id'))
         if temp_path and os.path.exists(temp_path):
@@ -10750,15 +10759,15 @@ def import_classroom_group_students(request, pk):
     try:
         pd_module = _require_pandas()
     except RuntimeError as exc:
-        return JsonResponse({'status': 'error', 'message': str(exc)}, status=500)
+        return _json_failure(request, 'excel_reader_unavailable', str(exc), status=500, exception=exc)
 
     if action == 'upload':
         excel_file = request.FILES.get('excel_file')
         if not excel_file:
-            return JsonResponse({'status': 'error', 'message': '请先选择 Excel 文件'}, status=400)
+            return _json_failure(request, 'excel_missing_file', '请先选择 Excel 文件')
         suffix = os.path.splitext(excel_file.name)[1].lower()
         if suffix not in STUDENT_IMPORT_SUFFIXES:
-            return JsonResponse({'status': 'error', 'message': '仅支持 .xlsx、.xls、.xlsm 文件'}, status=400)
+            return _json_failure(request, 'excel_unsupported_format', '仅支持 .xlsx、.xls、.xlsm 文件')
         file_id, temp_path = _save_uploaded_temp_file(excel_file, suffix)
         try:
             preview = _build_student_import_preview(pd_module, temp_path)
@@ -10770,19 +10779,19 @@ def import_classroom_group_students(request, pk):
         except Exception as exc:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
-            return JsonResponse({'status': 'error', 'message': f'解析失败：{exc}'}, status=400)
+            return _json_failure(request, 'excel_parse_failed', f'解析失败：{exc}', exception=exc)
 
     file_id = request.POST.get('file_id')
     temp_path = _student_import_temp_path(file_id)
     if not temp_path:
-        return JsonResponse({'status': 'error', 'message': '临时文件已过期，请重新上传'}, status=400)
+        return _json_failure(request, 'excel_temp_file_missing', '临时文件已过期，请重新上传')
     sheet_name = str(request.POST.get('sheet_name', '')).strip() or None
     if action == 'preview':
         try:
             preview = _build_student_import_preview(pd_module, temp_path, requested_sheet=sheet_name)
             return JsonResponse({**preview, 'file_id': str(file_id)})
         except Exception as exc:
-            return JsonResponse({'status': 'error', 'message': f'解析失败：{exc}'}, status=400)
+            return _json_failure(request, 'excel_preview_failed', f'解析失败：{exc}', exception=exc)
 
     import_mode = _resolve_student_import_mode(request.POST.get('import_mode'))
     try:
@@ -10931,7 +10940,7 @@ def import_classroom_group_students(request, pk):
             'unassigned': unassigned_result,
         })
     except Exception as exc:
-        return JsonResponse({'status': 'error', 'message': str(exc)}, status=400)
+        return _json_failure(request, 'excel_confirm_failed', str(exc), exception=exc)
 
 
 def _build_constraint_maps(classroom, students):
@@ -11021,57 +11030,27 @@ def _seat_is_valid(student, seat, assignments, maps, required_group_map=None):
     return True
 
 
-def _assign_pairs(students, seats, seat_map, assignments, maps, required_group_map=None):
-    must_pairs = maps[6]
-    available = seats[:]
-    available_set = set(available)
+def _plan_seats(students, seats, maps, *, preferred_groups=None, allow_repair=True):
+    def valid(student, seat, assignments):
+        return _seat_is_valid(student, seat, assignments, maps)
 
-    for student in students:
-        if student.pk in assignments:
-            continue
-        pairs = must_pairs.get(student.pk, [])
-        for other_id, dist in pairs:
-            if other_id in assignments:
-                other_seat = assignments[other_id]
-                for seat in list(available):
-                    if abs(seat.row - other_seat.row) + abs(seat.col - other_seat.col) <= dist:
-                        if _seat_is_valid(student, seat, assignments, maps, required_group_map):
-                            assignments[student.pk] = seat
-                            if seat in available_set:
-                                available_set.remove(seat)
-                                available.remove(seat)
-                            break
-                continue
-            other_student = next((s for s in students if s.pk == other_id), None)
-            if not other_student or other_student.pk in assignments:
-                continue
-
-            for seat in list(available):
-                if not _seat_is_valid(student, seat, assignments, maps, required_group_map):
-                    continue
-                for r in range(-dist, dist + 1):
-                    for c in range(-dist, dist + 1):
-                        if abs(r) + abs(c) > dist:
-                            continue
-                        if r == 0 and c == 0:
-                            continue
-                        neighbor = seat_map.get((seat.row + r, seat.col + c))
-                        if neighbor and neighbor in available_set and neighbor.pk != seat.pk:
-                            if _seat_is_valid(other_student, neighbor, assignments, maps, required_group_map):
-                                assignments[student.pk] = seat
-                                assignments[other_student.pk] = neighbor
-                                if seat in available_set:
-                                    available_set.remove(seat)
-                                    available.remove(seat)
-                                if neighbor in available_set:
-                                    available_set.remove(neighbor)
-                                    available.remove(neighbor)
-                                break
-                    if student.pk in assignments:
-                        break
-                if student.pk in assignments:
-                    break
-    return available
+    fixed, *_, must_pairs, forbid_pairs = maps
+    # 常规排座沿用策略顺序，优先保留固定位置和相邻学生的位置。
+    ordered = sorted(students, key=lambda st: (st.pk not in fixed, st.pk not in must_pairs))
+    available = list(seats)
+    assignments = {}
+    for student in ordered:
+        for index, seat in enumerate(available):
+            if _seat_is_valid(student, seat, assignments, maps, preferred_groups):
+                assignments[student.pk] = available.pop(index)
+                break
+        else:
+            if not allow_repair:
+                return None
+            return match_constrained_seats(
+                students, seats, valid, must_pairs, forbid_pairs, preferred_groups=preferred_groups,
+            )
+    return assignments
 
 
 def _load_rotation_context(classroom, seats, preferences=None):
@@ -11084,34 +11063,12 @@ def _load_rotation_context(classroom, seats, preferences=None):
 
 
 def _arrange_standard(classroom, students, seats, method, *, preferences=None, previous_pairs=None,
-                      rotation_context=None, deskmate_affinity=None):
+                      rotation_context=None, deskmate_affinity=None, allow_repair=True):
     seats = [s for s in seats if s.cell_type == SeatCellType.SEAT]
-    seat_map = _build_seat_map(seats)
-
-    fixed_seats, must_rows, must_cols, forbid_rows, forbid_cols, forbid_seats, must_pairs, forbid_pairs = _build_constraint_maps(classroom, students)
-    maps = (fixed_seats, must_rows, must_cols, forbid_rows, forbid_cols, forbid_seats, must_pairs, forbid_pairs)
-
-    assignments = {}
-    available = seats.copy()
-
-    for student in students:
-        if student.pk in fixed_seats:
-            target = seat_map.get(fixed_seats[student.pk])
-            if target and _seat_is_valid(student, target, assignments, maps):
-                assignments[student.pk] = target
-                if target in available:
-                    available.remove(target)
-
-    available = _assign_pairs(students, available, seat_map, assignments, maps)
-
-    for student in students:
-        if student.pk in assignments:
-            continue
-        for seat in list(available):
-            if _seat_is_valid(student, seat, assignments, maps):
-                assignments[student.pk] = seat
-                available.remove(seat)
-                break
+    maps = _build_constraint_maps(classroom, students)
+    assignments = _plan_seats(students, seats, maps, allow_repair=allow_repair)
+    if assignments is None:
+        return False
 
     preserve_rows = method in {'score_desc', 'score_asc', 'good_front', 'good_back', 'score_spread'}
     optimize_positions(
@@ -11138,15 +11095,15 @@ def _arrange_standard(classroom, students, seats, method, *, preferences=None, p
         if seat:
             seat.student = student
             seat.save(update_fields=['student'])
+    return True
 
 
-def _arrange_grouped(classroom, students, method, *, preferences=None, previous_pairs=None, rotation_context=None):
-    groups = list(classroom.groups.all())
+def _arrange_grouped(classroom, students, method, *, preferences=None, previous_pairs=None,
+                     rotation_context=None, allow_repair=True):
+    all_seat_cells = list(classroom.seats.filter(cell_type=SeatCellType.SEAT).order_by('row', 'col'))
+    active_groups = {seat.group_id for seat in all_seat_cells if seat.group_id is not None}
+    groups = [group for group in classroom.groups.all() if group.pk in active_groups]
     if not groups:
-        return False
-
-    group_seats = {group.pk: list(group.seats.filter(cell_type=SeatCellType.SEAT).order_by('row', 'col')) for group in groups}
-    if not any(group_seats.values()):
         return False
 
     students_sorted = sorted(students, key=lambda s: s.score or 0, reverse=True)
@@ -11182,59 +11139,23 @@ def _arrange_grouped(classroom, students, method, *, preferences=None, previous_
         
         for s_sum, p_students in pairs_with_sum:
 
-            target_group = min(groups, key=lambda g: group_sums[g.pk])
+            target_group = min(groups, key=lambda g: (group_sums[g.pk], len(group_buckets[g.pk])))
             group_buckets[target_group.pk].extend(p_students)
             group_sums[target_group.pk] += s_sum
     else:
         return False
 
-    fixed_seats, must_rows, must_cols, forbid_rows, forbid_cols, forbid_seats, must_pairs, forbid_pairs = _build_constraint_maps(classroom, students)
-    maps = (fixed_seats, must_rows, must_cols, forbid_rows, forbid_cols, forbid_seats, must_pairs, forbid_pairs)
+    maps = _build_constraint_maps(classroom, students)
+    preferred_groups = {
+        student.pk: group.pk for group in groups for student in group_buckets[group.pk]
+    }
+    assignments = _plan_seats(
+        students_sorted, all_seat_cells, maps, preferred_groups=preferred_groups, allow_repair=allow_repair,
+    )
+    if assignments is None:
+        return False
 
-    group_candidate_seats = []
-    required_group_map = {}
-    for group in groups:
-        seats = group_seats.get(group.pk, [])
-        group_candidate_seats.extend(seats)
-        if seats:
-            for student in group_buckets[group.pk]:
-                required_group_map[student.pk] = group.pk
-
-    all_seat_cells = list(classroom.seats.filter(cell_type=SeatCellType.SEAT).order_by('row', 'col'))
-    all_seat_map = _build_seat_map(all_seat_cells)
-    assignments = {}
-    available = group_candidate_seats[:]
-
-    students_priority = sorted(students, key=lambda s: (s.pk not in required_group_map, -(s.score or 0), s.pk))
-
-    for student in students_priority:
-        if student.pk in fixed_seats:
-            target = all_seat_map.get(fixed_seats[student.pk])
-            if target and target in available and _seat_is_valid(student, target, assignments, maps, required_group_map):
-                assignments[student.pk] = target
-                available.remove(target)
-
-    available = _assign_pairs(students_priority, available, all_seat_map, assignments, maps, required_group_map)
-
-    for student in students_priority:
-        if student.pk in assignments:
-            continue
-        for seat in list(available):
-            if _seat_is_valid(student, seat, assignments, maps, required_group_map):
-                assignments[student.pk] = seat
-                available.remove(seat)
-                break
-
-    remaining_seats = [seat for seat in all_seat_cells if seat.pk not in {s.pk for s in assignments.values()}]
-    remaining_students = [s for s in students_priority if s.pk not in assignments]
-
-    for student in list(remaining_students):
-        for seat in list(remaining_seats):
-            if _seat_is_valid(student, seat, assignments, maps, required_group_map):
-                assignments[student.pk] = seat
-                remaining_seats.remove(seat)
-                break
-
+    required_group_map = {sid: seat.group_id for sid, seat in assignments.items()}
     optimize_positions(
         students, all_seat_cells, assignments, rotation_context,
         lambda student, seat, simulated: _seat_is_valid(student, seat, simulated, maps, required_group_map),
@@ -11261,7 +11182,7 @@ def _arrange_grouped(classroom, students, method, *, preferences=None, previous_
 
 
 def _run_arrangement(classroom, method, *, sort_definition=None, preferences=None, previous_pairs=None,
-                     rotation_context=None):
+                     rotation_context=None, allow_repair=True):
     if preferences is None:
         preferences = load_preferences(classroom) if method in BUILTIN_METHODS else DEFAULT_PREFERENCES.copy()
     else:
@@ -11316,59 +11237,17 @@ def _run_arrangement(classroom, method, *, sort_definition=None, preferences=Non
             seats.extend(current if row % 2 == 1 else list(reversed(current)))
     elif method in ['group_balanced', 'group_mentor']:
         return _arrange_grouped(classroom, students, method, preferences=preferences,
-                                previous_pairs=previous_pairs, rotation_context=rotation_context)
+                                previous_pairs=previous_pairs, rotation_context=rotation_context,
+                                allow_repair=allow_repair)
     elif method == 'field_sort':
         students = sort_students(
             students,
             sort_definition or definition_for_field('name', 'asc', 'pinyin_initial'),
         )
 
-    _arrange_standard(classroom, students, seats, method, preferences=preferences,
-                      previous_pairs=previous_pairs, rotation_context=rotation_context,
-                      deskmate_affinity=deskmate_affinity)
-    return True
-
-
-def _attempt_auto_constraint_fix(classroom, preferred_method=None, *, preferences=None, previous_pairs=None,
-                                 rotation_context=None):
-    methods = []
-    if preferred_method:
-        methods.append(preferred_method)
-    methods.extend([
-        'random',
-        'score_spread',
-        'score_desc',
-        'score_asc',
-        'good_front',
-        'good_back',
-        'group_balanced',
-        'group_mentor',
-    ])
-
-    seen = set()
-    ordered_methods = []
-    for m in methods:
-        if m not in seen:
-            ordered_methods.append(m)
-            seen.add(m)
-
-    for method in ordered_methods:
-        tries = 16 if method in ['random', 'score_spread'] else 5
-        for _ in range(tries):
-            try:
-                with transaction.atomic():
-                    ok = _run_arrangement(classroom, method, preferences=preferences,
-                                          previous_pairs=previous_pairs, rotation_context=rotation_context)
-                    if not ok:
-                        raise ValueError('arrange_failed')
-                    _stabilize_layout_with_rules(classroom)
-                    issues = _layout_hard_issues(classroom)
-                    if issues:
-                        raise ValueError('constraint_failed')
-                return True
-            except Exception:
-                continue
-    return False
+    return _arrange_standard(classroom, students, seats, method, preferences=preferences,
+                             previous_pairs=previous_pairs, rotation_context=rotation_context,
+                             deskmate_affinity=deskmate_affinity, allow_repair=allow_repair)
 
 
 @require_http_methods(['GET', 'POST'])
@@ -11388,7 +11267,8 @@ def auto_arrange_seats(request, pk):
     if request.method == 'POST':
         is_ajax = request.headers.get('x-requested-with') == 'XMLHttpRequest'
 
-        def _arrange_error(message, status=400):
+        def _arrange_error(message, *, code, status=400):
+            request._usage_error_code = code
             if is_ajax:
                 return JsonResponse({'status': 'error', 'message': message}, status=status)
             return HttpResponse(message, status=status)
@@ -11402,7 +11282,8 @@ def auto_arrange_seats(request, pk):
             method=method,
         )
         if intervention.get('cancelled'):
-            return _arrange_error(intervention.get('reason') or '排座操作已被插件取消', status=409)
+            return _arrange_error(intervention.get('reason') or '排座操作已被插件取消',
+                                  code='arrange_plugin_cancelled', status=409)
         method = str((intervention.get('context') or {}).get('method') or method).strip()
         if method not in {
             'random',
@@ -11415,16 +11296,16 @@ def auto_arrange_seats(request, pk):
             'group_mentor',
             'subject_champion',
         }:
-            return _arrange_error('不支持的自动排座策略', status=400)
+            return _arrange_error('不支持的自动排座策略', code='arrange_invalid_method')
         students_count = classroom.students.count()
         seat_cells_count = classroom.seats.filter(cell_type=SeatCellType.SEAT).count()
         if seat_cells_count < students_count:
             message = f'可用座位不足(座位:{seat_cells_count} < 学生:{students_count})，无法保证100%入座，请在布局编辑中增加座位。'
-            return _arrange_error(message, status=400)
+            return _arrange_error(message, code='arrange_insufficient_seats')
         if method == 'subject_champion' and not champion_subjects(classroom.students.all()):
             return _arrange_error(
                 '没有找到分科成绩。请先在导入成绩表时把语文、数学等各科成绩作为自定义信息一并导入，再使用单科王同桌。',
-                status=400,
+                code='arrange_missing_scores',
             )
 
         preferences = load_preferences(classroom)
@@ -11449,59 +11330,33 @@ def auto_arrange_seats(request, pk):
             return JsonResponse(payload)
 
         before_state = _capture_history_state(classroom)
+        options = dict(preferences=preferences, previous_pairs=previous_pairs, rotation_context=rotation_context)
         try:
             with transaction.atomic():
-                if not _run_arrangement(classroom, method, preferences=preferences,
-                                        previous_pairs=previous_pairs, rotation_context=rotation_context):
-                    raise ValueError('未设置小组或小组没有座位')
+                # 快速方案不完整时尚未写库。只用原策略再尝试一次完整约束匹配。
+                auto_fixed = not _run_arrangement(classroom, method, allow_repair=False, **options)
+                if auto_fixed and not _run_arrangement(classroom, method, **options):
+                    raise ConstraintServiceError('未设置小组或小组没有座位', code='arrange_missing_groups')
 
                 _stabilize_layout_with_rules(classroom, request)
                 violations = _layout_hard_issues(classroom)
                 if violations:
-                    raise ValueError(f'约束未满足，排座已回滚：{_format_issues_preview(violations)}')
+                    raise ConstraintServiceError(f'约束未满足，排座已回滚：{_format_issues_preview(violations)}')
+        except ConstraintServiceError as e:
+            return _arrange_error(str(e), code=e.code)
         except ValueError as e:
-            if _attempt_auto_constraint_fix(classroom, preferred_method=method,
-                                            preferences=preferences, previous_pairs=previous_pairs,
-                                            rotation_context=rotation_context):
-                _push_snapshot_action(
-                    request,
-                    classroom,
-                    before_state,
-                    'auto_arrange',
-                    extra={
-                        'method': method,
-                        'auto_fixed': True,
-                    },
-                )
-                _emit_plugin_hook(
-                    'seats_arranged',
-                    request=request,
-                    classroom=classroom,
-                    payload={'method': method, 'auto_fixed': True},
-                )
-                if is_ajax:
-                    return _arrange_success(auto_fixed=True)
-                return redirect('classroom_detail', pk=pk)
-            return _arrange_error(str(e), status=400)
+            return _arrange_error(str(e), code='arrange_invalid_input')
 
         _push_snapshot_action(
-            request,
-            classroom,
-            before_state,
-            'auto_arrange',
-            extra={
-                'method': method,
-                'auto_fixed': False,
-            },
+            request, classroom, before_state, 'auto_arrange',
+            extra={'method': method, 'auto_fixed': auto_fixed},
         )
         _emit_plugin_hook(
-            'seats_arranged',
-            request=request,
-            classroom=classroom,
-            payload={'method': method, 'auto_fixed': False},
+            'seats_arranged', request=request, classroom=classroom,
+            payload={'method': method, 'auto_fixed': auto_fixed},
         )
         if is_ajax:
-            return _arrange_success()
+            return _arrange_success(auto_fixed=auto_fixed)
         return redirect('classroom_detail', pk=pk)
     if request.headers.get('x-requested-with') == 'XMLHttpRequest':
         return JsonResponse({'status': 'error'}, status=400)
@@ -12383,14 +12238,15 @@ def move_student(request, pk):
             target_seat = get_object_or_404(Seat, classroom=classroom, row=target_row, col=target_col)
 
             if target_seat.cell_type != SeatCellType.SEAT:
-                return JsonResponse({'status': 'error', 'message': '目标位置不可入座'}, status=400)
+                return _json_failure(request, 'move_not_seatable', '目标位置不可入座')
 
             before_state = _capture_history_state(classroom)
             with transaction.atomic():
                 action = _perform_move(classroom, student, target_seat, group_move_mode=group_move_mode)
                 violations = _stabilize_layout_with_rules(classroom, request, trigger_student_id=student.pk)
                 if violations:
-                    raise ValueError(f'移动失败：{_format_issues_preview(violations)}')
+                    raise ConstraintServiceError(f'移动失败：{_format_issues_preview(violations)}',
+                                                 code='move_constraint_conflict')
             _push_snapshot_action(request, classroom, before_state, 'move', extra=action)
             _emit_plugin_hook(
                 'student_moved',
@@ -12399,10 +12255,12 @@ def move_student(request, pk):
                 payload=action,
             )
             return JsonResponse({'status': 'success'})
+        except ConstraintServiceError as e:
+            return _json_failure(request, e.code, str(e))
         except ValueError as e:
-            return JsonResponse({'status': 'error', 'message': str(e)}, status=400)
+            return _json_failure(request, 'move_invalid_input', str(e), exception=e)
         except Exception as e:
-            return JsonResponse({'status': 'error', 'message': str(e)}, status=400)
+            return _json_failure(request, 'move_failed', str(e), exception=e)
     return JsonResponse({'status': 'error'}, status=400)
 
 
@@ -16065,11 +15923,11 @@ def undo_action(request, pk):
     classroom = get_object_or_404(Classroom, pk=pk)
     entry = _get_history_queryset(pk).filter(is_applied=True).order_by('-pk').first()
     if not entry:
-        return JsonResponse({'status': 'error', 'message': '没有可撤销操作'}, status=400)
+        return _json_failure(request, 'history_empty', '没有可撤销操作')
     action = entry.payload or {}
     with transaction.atomic():
         if not _apply_recorded_history_action(classroom, action, forward=False):
-            return JsonResponse({'status': 'error', 'message': '撤销失败：历史记录不可用'}, status=400)
+            return _json_failure(request, 'history_unavailable', '撤销失败：历史记录不可用')
         entry.is_applied = False
         entry.save(update_fields=['is_applied'])
     return JsonResponse({'status': 'success'})
@@ -16079,11 +15937,11 @@ def redo_action(request, pk):
     classroom = get_object_or_404(Classroom, pk=pk)
     entry = _get_history_queryset(pk).filter(is_applied=False).order_by('pk').first()
     if not entry:
-        return JsonResponse({'status': 'error', 'message': '没有可重做操作'}, status=400)
+        return _json_failure(request, 'history_empty', '没有可重做操作')
     action = entry.payload or {}
     with transaction.atomic():
         if not _apply_recorded_history_action(classroom, action, forward=True):
-            return JsonResponse({'status': 'error', 'message': '重做失败：历史记录不可用'}, status=400)
+            return _json_failure(request, 'history_unavailable', '重做失败：历史记录不可用')
         entry.is_applied = True
         entry.save(update_fields=['is_applied'])
     return JsonResponse({'status': 'success'})
@@ -18140,7 +17998,7 @@ def frontend_store_set(request):
             FrontendKVStore.objects.update_or_create(key=key, defaults={'value': value})
         return JsonResponse({'status': 'success', 'persisted': bool(key and len(key) <= 255)})
     except Exception as e:
-        return JsonResponse({'status': 'error', 'message': str(e)}, status=400)
+        return _json_failure(request, 'store_write_failed', str(e), exception=e)
 
 @csrf_exempt
 @require_POST
@@ -18153,7 +18011,7 @@ def frontend_store_delete(request):
             FrontendKVStore.objects.filter(key=key).delete()
         return JsonResponse({'status': 'success'})
     except Exception as e:
-        return JsonResponse({'status': 'error', 'message': str(e)}, status=400)
+        return _json_failure(request, 'store_delete_failed', str(e), exception=e)
 
 
 def _local_update_request(view):
@@ -18304,18 +18162,25 @@ def frontend_improve_events(request):
         data = json.loads(request.body or b'{}')
     except Exception:
         return JsonResponse({'ok': False, 'status': 'error', 'message': '请求格式错误'}, status=400)
-    events = data.get('events') if isinstance(data.get('events'), list) else []
+    events = data.get('events') if isinstance(data, dict) and isinstance(data.get('events'), list) else []
     accepted = 0
     for item in events[:200]:
         if not isinstance(item, dict):
             continue
+        metadata = dict(item['metadata']) if isinstance(item.get('metadata'), dict) else {}
+        status = str(item.get('status') or '').strip().lower()
+        if item.get('status_bucket') or status in {'4xx', '5xx'}:
+            metadata['status_bucket'] = item.get('status_bucket') or status
         share_usage_event(
             item.get('feature', 'unknown'),
             item.get('action', 'use'),
-            success=item.get('success', True),
-            duration_ms=int(item.get('duration_ms') or 0),
-            count=int(item.get('count') or 1),
-            metadata=item.get('metadata') if isinstance(item.get('metadata'), dict) else None,
+            success=item.get('success', True) if status not in {'error', 'failed', 'failure'} else False,
+            duration_ms=item.get('duration_ms'),
+            count=item.get('count'),
+            occurred_at=item.get('occurred_at'),
+            error_code=item.get('error_code'),
+            status_code=item.get('status_code') or (status if status.isdigit() else None),
+            metadata=metadata,
         )
         accepted += 1
     return JsonResponse({'ok': True, 'status': 'success', 'accepted': accepted})
@@ -18330,7 +18195,7 @@ def frontend_improve_logs(request):
         data = json.loads(request.body or b'{}')
     except Exception:
         return JsonResponse({'ok': False, 'status': 'error', 'message': '请求格式错误'}, status=400)
-    logs = data.get('logs') if isinstance(data.get('logs'), list) else []
+    logs = data.get('logs') if isinstance(data, dict) and isinstance(data.get('logs'), list) else []
     accepted = 0
     for item in logs[:200]:
         if not isinstance(item, dict):
@@ -18341,6 +18206,7 @@ def frontend_improve_logs(request):
             item.get('code', ''),
             message=str(item.get('message') or '')[:240],
             context=item.get('context') if isinstance(item.get('context'), dict) else None,
+            occurred_at=item.get('occurred_at'),
         )
         accepted += 1
     return JsonResponse({'ok': True, 'status': 'success', 'accepted': accepted})

@@ -1,19 +1,21 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import queue
+import re
 import ssl
 import sys
 import threading
 import time
-import urllib.error
 import urllib.request
 import uuid
 from typing import Any
 
 from django.conf import settings
+from django.db import DatabaseError
 from django.utils import timezone
 
 from .models import CloudSession, FrontendKVStore
@@ -29,9 +31,17 @@ DATA_SHARING_PROMPT_SEEN_VERSION_KEY = 'data_sharing_prompt_seen_version'
 DATA_SHARING_DEFAULT_LOG_RETENTION_DAYS = 30
 DATA_SHARING_MAX_LOG_RETENTION_DAYS = 365
 
-_QUEUE: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue(maxsize=1000)
+_QUEUE: queue.Queue[tuple[str, str, dict[str, Any]]] = queue.Queue(maxsize=1000)
 _WORKER_LOCK = threading.Lock()
 _WORKER_STARTED = False
+# 桌面进程内所有页面、接口与日志共享一次会话，不使用登录凭据或持久化标识。
+_SESSION_ID = uuid.uuid4().hex
+_POLL_ACTIONS = frozenset({
+    'realtime_status', 'classroom_state', 'network_status', 'desktop_update_state',
+    'desktop_update_status', 'desktop_startup_update_result', 'cloud_sync_status',
+    'ai_session_status', 'wendao_status', 'drop_status', 'agent_access_pending',
+})
+_TRANSPORT_ACTIONS = frozenset({'frontend_improve_events', 'frontend_improve_logs'})
 _TRUE_VALUES = {'1', 'true', 'yes', 'on', 'enabled', 'enable', '是', '开启'}
 
 
@@ -62,8 +72,12 @@ def get_data_sharing_enabled() -> bool:
 
 
 def set_data_sharing_enabled(enabled: Any) -> bool:
+    global _SESSION_ID
     value = _bool_value(enabled, False)
     _kv_set(DATA_SHARING_ENABLED_KEY, '1' if value else '0')
+    if not value:
+        # 作废尚未发送的队列项。再次启用时不串联两次授权期间的活动。
+        _SESSION_ID = uuid.uuid4().hex
     return value
 
 
@@ -147,6 +161,7 @@ def _get_app_version() -> str:
 def _client_payload() -> dict[str, Any]:
     payload = {
         'install_id': get_or_create_install_id(),
+        'session_id': _SESSION_ID,
         'app_version': _get_app_version(),
         'platform': sys.platform,
         'source': 'local-django',
@@ -188,34 +203,39 @@ def _post_json(url: str, payload: dict[str, Any], timeout: int = 4) -> None:
         response.read()
 
 
+def _send_batch(batch) -> None:
+    session_id = _SESSION_ID
+    grouped = {'usage': [], 'log': []}
+    for queued_session, kind, item in batch:
+        if queued_session == session_id:
+            grouped[kind].append(item)
+    if not any(grouped.values()) or not get_data_sharing_enabled():
+        return
+    client = _client_payload()
+    for kind, key, url in (
+        ('usage', 'events', DATA_SHARING_USAGE_URL),
+        ('log', 'logs', DATA_SHARING_LOGS_URL),
+    ):
+        if grouped[kind] and session_id == _SESSION_ID:
+            try:
+                _post_json(url, {'client': client, key: grouped[kind]})
+            except (OSError, ValueError):
+                continue
+
+
 def _worker_loop() -> None:
     while True:
-        kind, item = _QUEUE.get()
-        batch = [item]
+        batch = [_QUEUE.get()]
+        deadline = time.monotonic() + 0.15
         while len(batch) < 50:
             try:
-                next_kind, next_item = _QUEUE.get_nowait()
+                batch.append(_QUEUE.get(timeout=max(0, deadline - time.monotonic())))
             except queue.Empty:
                 break
-            if next_kind == kind:
-                batch.append(next_item)
-            else:
-                try:
-                    _QUEUE.put_nowait((next_kind, next_item))
-                except queue.Full:
-                    pass
-                break
         try:
-            payload = {'client': _client_payload()}
-            if kind == 'log':
-                payload['logs'] = batch
-                _post_json(DATA_SHARING_LOGS_URL, payload)
-            else:
-                payload['events'] = batch
-                _post_json(DATA_SHARING_USAGE_URL, payload)
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-            pass
+            _send_batch(batch)
         except Exception:
+            # 统计失败不得中断应用或结束后续批次的处理。
             pass
 
 
@@ -232,13 +252,34 @@ def _ensure_worker() -> None:
 
 
 def _enqueue(kind: str, item: dict[str, Any]) -> None:
+    session_id = _SESSION_ID
     if not get_data_sharing_enabled():
         return
     _ensure_worker()
     try:
-        _QUEUE.put_nowait((kind, item))
+        _QUEUE.put_nowait((session_id, kind, item))
     except queue.Full:
         pass
+
+
+def _event_timestamp(value):
+    if value is None:
+        return time.time()
+    try:
+        timestamp = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return time.time()
+    if timestamp > 9_999_999_999:
+        timestamp /= 1000
+    now = time.time()
+    return timestamp if math.isfinite(timestamp) and 0 < timestamp <= now + 60 else now
+
+
+def _bounded_int(value, default, lower, upper):
+    try:
+        return max(lower, min(upper, int(value)))
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def share_usage_event(
@@ -248,18 +289,37 @@ def share_usage_event(
     success: bool = True,
     duration_ms: int = 0,
     count: int = 1,
+    occurred_at: float | None = None,
+    error_code: str = '',
+    status_code: int | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> None:
+    metadata = dict(metadata or {})
+    code = _bounded_int(status_code or metadata.get('status_code'), 0, 0, 999)
+    bucket = str(metadata.get('status_bucket', '')).strip().lower()
+    if 100 <= code <= 599:
+        bucket = f'{code // 100}xx'
+        metadata.update(status_code=code, status_bucket=bucket)
+    else:
+        code = 0
+    success = _bool_value(success, True) and bucket not in {'4xx', '5xx'}
+    if not success:
+        if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.-]{0,63}', str(error_code or '')):
+            error_code = f'http_{code or bucket}' if bucket in {'4xx', '5xx'} else 'application_error'
+        metadata['error_category'] = {'4xx': 'client_error', '5xx': 'server_error'}.get(bucket, 'application_error')
+    else:
+        metadata.pop('error_category', None)
     _enqueue(
         'usage',
         {
             'feature': str(feature or 'unknown')[:80],
             'action': str(action or 'use')[:80],
-            'success': bool(success),
-            'duration_ms': max(0, int(duration_ms or 0)),
-            'count': max(1, int(count or 1)),
-            'occurred_at': time.time(),
-            'metadata': metadata or {},
+            'success': success,
+            'error_code': str(error_code) if not success else '',
+            'duration_ms': _bounded_int(duration_ms, 0, 0, 86_400_000),
+            'count': _bounded_int(count, 1, 1, 100_000),
+            'occurred_at': _event_timestamp(occurred_at),
+            'metadata': metadata,
         },
     )
 
@@ -271,6 +331,7 @@ def share_log(
     *,
     message: str = '',
     context: dict[str, Any] | None = None,
+    occurred_at: float | None = None,
 ) -> None:
     _enqueue(
         'log',
@@ -279,7 +340,7 @@ def share_log(
             'source': str(source or 'client')[:80],
             'code': str(code or '')[:80],
             'message': str(message or '')[:240],
-            'occurred_at': time.time(),
+            'occurred_at': _event_timestamp(occurred_at),
             'context': context or {},
         },
     )
@@ -318,28 +379,68 @@ def _feature_for_url_name(url_name: str) -> str:
     return 'other'
 
 
+def usage_exception_code(exception):
+    # 仅按类型分类，不读取异常消息、堆栈、路径或请求正文。
+    for error_type, code in (
+        (PermissionError, 'permission_denied'), (TimeoutError, 'timeout'),
+        (DatabaseError, 'database_error'), (ConnectionError, 'connection_error'),
+        (OSError, 'io_error'), (json.JSONDecodeError, 'invalid_json'),
+    ):
+        if isinstance(exception, error_type):
+            return code
+    return ''
+
+
+def _failure_code(request, action, status_code):
+    explicit = getattr(request, '_usage_error_code', '')
+    if explicit:
+        return explicit
+    if action in {'desktop_update_state', 'desktop_update_check', 'desktop_update_dismiss'} and status_code == 502:
+        return 'update_check_failed'
+    if action in {'exam_estimate', 'exam_generate'}:
+        if status_code == 409:
+            return 'exam_layout_changed'
+        if status_code == 400:
+            return 'exam_invalid_plan'
+    return f'http_{status_code}'
+
+
 class DataSharingUsageMiddleware:
     def __init__(self, get_response):
         self.get_response = get_response
+
+    def process_exception(self, request, exception):
+        request._usage_error_code = usage_exception_code(exception)
 
     def __call__(self, request):
         started_at = time.monotonic()
         response = self.get_response(request)
         try:
             url_name = getattr(getattr(request, 'resolver_match', None), 'url_name', '') or ''
+            action = url_name.removesuffix('_slash')
+            if action in _TRANSPORT_ACTIONS:
+                return response
+            method = str(getattr(request, 'method', '') or '').upper()
+            status_code = int(getattr(response, 'status_code', 200) or 200)
+            error_code = getattr(request, '_usage_error_code', '')
+            success = status_code < 400 and not error_code
+            # 仅抑制正常后台读取。轮询失败和同名写操作保留，正常轮询无需查询本地配置。
+            if success and method in {'GET', 'HEAD'} and action in _POLL_ACTIONS:
+                return response
             feature = _feature_for_url_name(url_name)
             if feature:
                 duration_ms = int((time.monotonic() - started_at) * 1000)
-                status_code = int(getattr(response, 'status_code', 200) or 200)
+                metadata = {'method': method, 'status_bucket': f'{status_code // 100}xx'}
+                if action in _POLL_ACTIONS and method in {'GET', 'HEAD'}:
+                    metadata['poll'] = True
                 share_usage_event(
                     feature,
                     url_name,
-                    success=status_code < 500,
+                    success=success,
+                    status_code=status_code,
+                    error_code='' if success else _failure_code(request, action, status_code),
                     duration_ms=duration_ms,
-                    metadata={
-                        'method': str(getattr(request, 'method', '') or ''),
-                        'status_bucket': f'{status_code // 100}xx',
-                    },
+                    metadata=metadata,
                 )
         except Exception:
             pass

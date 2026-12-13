@@ -10,6 +10,10 @@ from .models import SeatCellType, SeatConstraint, Student, StudentTag, StudentTa
 class ConstraintServiceError(ValueError):
     """Raised when constraint data is invalid or cannot be applied."""
 
+    def __init__(self, message, *, code="constraint_conflict"):
+        super().__init__(message)
+        self.code = code
+
 
 CONSTRAINT_TYPE_DEFINITIONS = (
     {
@@ -790,6 +794,14 @@ def _tag_rule_member_ids(rule):
     return list(tag.memberships.filter(classroom_id=rule.classroom_id).values_list("student_id", flat=True))
 
 
+def _restrict_axis(allowed, student_id, values):
+    # 每条指定区域都必须满足。保留空交集，避免把冲突误当成没有限制。
+    if student_id in allowed:
+        allowed[student_id].intersection_update(values)
+    else:
+        allowed[student_id] = set(values)
+
+
 def _apply_tag_rule_to_maps(rule, must_rows, must_cols, forbid_rows, forbid_cols, forbid_seats, forbid_pairs):
     if not getattr(rule, "enabled", True):
         return
@@ -803,10 +815,10 @@ def _apply_tag_rule_to_maps(rule, must_rows, must_cols, forbid_rows, forbid_cols
     if rule.rule_type == StudentTagRule.RuleType.MUST_AREA:
         if row_values is not None:
             for student_id in student_ids:
-                must_rows[student_id].update(row_values)
+                _restrict_axis(must_rows, student_id, row_values)
         if col_values is not None:
             for student_id in student_ids:
-                must_cols[student_id].update(col_values)
+                _restrict_axis(must_cols, student_id, col_values)
         return
 
     if rule.rule_type == StudentTagRule.RuleType.FORBID_AREA:
@@ -834,8 +846,8 @@ def _apply_tag_rule_to_maps(rule, must_rows, must_cols, forbid_rows, forbid_cols
 
 def compile_constraint_maps(classroom, constraints=None, tag_rules=None):
     fixed_seats = {}
-    must_rows = defaultdict(set)
-    must_cols = defaultdict(set)
+    must_rows = {}
+    must_cols = {}
     forbid_rows = defaultdict(set)
     forbid_cols = defaultdict(set)
     forbid_seats = defaultdict(set)
@@ -843,7 +855,7 @@ def compile_constraint_maps(classroom, constraints=None, tag_rules=None):
     forbid_pairs = defaultdict(set)
 
     if constraints is None:
-        constraints = classroom.constraints.filter(enabled=True)
+        constraints = classroom.constraints.filter(enabled=True).select_related("student", "target_student")
 
     for raw_constraint in constraints:
         constraint = _constraint_record(raw_constraint)
@@ -856,11 +868,11 @@ def compile_constraint_maps(classroom, constraints=None, tag_rules=None):
         elif constraint_type == SeatConstraint.ConstraintType.FORBID_SEAT and constraint["row"] and constraint["col"]:
             forbid_seats[student_id].add((constraint["row"], constraint["col"]))
         elif constraint_type == SeatConstraint.ConstraintType.MUST_ROW and constraint["row"]:
-            must_rows[student_id].add(constraint["row"])
+            _restrict_axis(must_rows, student_id, (constraint["row"],))
         elif constraint_type == SeatConstraint.ConstraintType.FORBID_ROW and constraint["row"]:
             forbid_rows[student_id].add(constraint["row"])
         elif constraint_type == SeatConstraint.ConstraintType.MUST_COL and constraint["col"]:
-            must_cols[student_id].add(constraint["col"])
+            _restrict_axis(must_cols, student_id, (constraint["col"],))
         elif constraint_type == SeatConstraint.ConstraintType.FORBID_COL and constraint["col"]:
             forbid_cols[student_id].add(constraint["col"])
         elif constraint_type in PAIR_CONSTRAINT_TYPES and constraint["target_student_id"]:

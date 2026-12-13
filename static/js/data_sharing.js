@@ -3,74 +3,46 @@ window.DataSharing = (function () {
 
     var _config = null;
     var _enabled = false;
-    var _sessionId = '';
     var _eventQueue = [];
     var _logQueue = [];
     var _flushTimer = null;
     var _initialized = false;
     var _flushInterval = 30000;
     var _maxQueueSize = 200;
-    var _pageLoadTime = Date.now();
-
-    function generateSessionId() {
-        var arr = new Uint8Array(16);
-        if (window.crypto && window.crypto.getRandomValues) {
-            window.crypto.getRandomValues(arr);
-        } else {
-            for (var i = 0; i < 16; i++) arr[i] = Math.floor(Math.random() * 256);
-        }
-        return Array.from(arr, function (b) { return b.toString(16).padStart(2, '0'); }).join('');
-    }
-
-    function getInstallId() {
-        var key = 'fuckseats_data_sharing_install_id';
-        var id = localStorage.getItem(key);
-        if (id) return id;
-        id = generateSessionId();
-        localStorage.setItem(key, id);
-        return id;
-    }
-
-    function getPlatform() {
-        var ua = navigator.userAgent || '';
-        if (/Windows/.test(ua)) return 'win32';
-        if (/Macintosh|Mac OS/.test(ua)) return 'darwin';
-        if (/Linux/.test(ua)) return 'linux';
-        if (/Android/.test(ua)) return 'android';
-        if (/iPhone|iPad/.test(ua)) return 'ios';
-        return 'unknown';
-    }
-
-    function getAppVersion() {
-        var el = document.querySelector('[data-app-version]');
-        return el ? el.dataset.appVersion : '0.0.0';
-    }
-
-    function clientPayload() {
-        return {
-            install_id: getInstallId(),
-            session_id: _sessionId,
-            app_version: getAppVersion(),
-            platform: getPlatform(),
-            source: 'frontend'
-        };
-    }
+    var _navigationHooked = false;
 
     function isEnabled() {
         return _enabled && _config && _config.enabled;
+    }
+
+    function applyConfig(config) {
+        var wasEnabled = isEnabled();
+        _config = config;
+        _enabled = !!config.enabled;
+        if (!_enabled) {
+            _eventQueue.length = 0;
+            _logQueue.length = 0;
+            if (_flushTimer !== null) clearInterval(_flushTimer);
+            _flushTimer = null;
+        } else if (!wasEnabled) {
+            _flushTimer = setInterval(flush, _flushInterval);
+            if (!_navigationHooked) {
+                hookNavigation();
+                _navigationHooked = true;
+            }
+            trackPageView();
+        }
+        return config;
     }
 
     function fetchConfig() {
         return fetch('/cloud/config')
             .then(function (r) { return r.json(); })
             .then(function (data) {
-                var ds = data.data_sharing || {};
-                _config = ds;
-                _enabled = !!ds.enabled;
-                return ds;
+                return applyConfig(data.data_sharing || {});
             })
             .catch(function () {
-                _enabled = false;
+                applyConfig({});
                 return null;
             });
     }
@@ -78,19 +50,7 @@ window.DataSharing = (function () {
     function init() {
         if (_initialized) return;
         _initialized = true;
-        _sessionId = generateSessionId();
-        fetchConfig().then(function () {
-            if (isEnabled()) {
-                startFlushTimer();
-                trackPageView();
-                hookNavigation();
-            }
-        });
-    }
-
-    function startFlushTimer() {
-        if (_flushTimer) return;
-        _flushTimer = setInterval(flush, _flushInterval);
+        fetchConfig();
         window.addEventListener('beforeunload', flush);
         document.addEventListener('visibilitychange', function () {
             if (document.visibilityState === 'hidden') flush();
@@ -100,14 +60,22 @@ window.DataSharing = (function () {
     function trackEvent(feature, action, opts) {
         if (!isEnabled()) return;
         opts = opts || {};
+        var metadata = sanitizeMetadata(opts.metadata);
+        var status = Number(opts.status_code || (opts.metadata && opts.metadata.status_code));
+        var hasStatus = Number.isInteger(status) && status >= 100 && status < 600;
+        var bucket = String(opts.status_bucket || (opts.metadata && opts.metadata.status_bucket) || '').trim();
+        var failed = hasStatus ? status >= 400 : /^[45]xx$/i.test(bucket);
+        if (!hasStatus && /^[1-5]xx$/i.test(bucket)) metadata.status_bucket = bucket.toLowerCase();
         _eventQueue.push({
             feature: String(feature || 'unknown').slice(0, 80),
             action: String(action || 'use').slice(0, 80),
-            success: opts.success !== false,
+            success: !/^(false|0|no|off)$/i.test(String(opts.success).trim()) && !failed,
+            status_code: hasStatus ? status : undefined,
+            error_code: /^[a-z][a-z0-9_.-]{0,63}$/i.test(opts.error_code || '') ? opts.error_code : undefined,
             duration_ms: Math.max(0, parseInt(opts.duration_ms) || 0),
             count: Math.max(1, parseInt(opts.count) || 1),
             occurred_at: Date.now() / 1000,
-            metadata: sanitizeMetadata(opts.metadata)
+            metadata: metadata
         });
         if (_eventQueue.length >= _maxQueueSize) flush();
     }
@@ -141,7 +109,7 @@ window.DataSharing = (function () {
         var result = {};
         var count = 0;
         for (var key in meta) {
-            if (!meta.hasOwnProperty(key)) continue;
+            if (!Object.prototype.hasOwnProperty.call(meta, key)) continue;
             if (SENSITIVE_KEYS.test(key)) continue;
             if (count >= 24) break;
             var val = meta[key];
@@ -196,11 +164,12 @@ window.DataSharing = (function () {
         var events = _eventQueue.splice(0, _maxQueueSize);
         var logs = _logQueue.splice(0, _maxQueueSize);
 
+        // 安装标识和会话由本地桌面进程统一提供，页面切换和禁用 Web 存储不影响上报。
         if (events.length > 0) {
-            sendBeacon('/api/improve/events', { client: clientPayload(), events: events });
+            sendBeacon('/api/improve/events', { events: events });
         }
         if (logs.length > 0) {
-            sendBeacon('/api/improve/logs', { client: clientPayload(), logs: logs });
+            sendBeacon('/api/improve/logs', { logs: logs });
         }
     }
 
@@ -219,7 +188,7 @@ window.DataSharing = (function () {
         }).catch(function () {});
     }
 
-    function trackFetchTiming(url, method, startTime, success) {
+    function trackFetchTiming(url, method, startTime, success, statusCode) {
         if (!isEnabled()) return;
         var duration = Date.now() - startTime;
         var path = url;
@@ -229,8 +198,9 @@ window.DataSharing = (function () {
         } catch (e) {}
         trackEvent(featureFromPath(path), 'api_call', {
             success: success,
+            status_code: statusCode,
             duration_ms: duration,
-            metadata: { method: method || 'GET', path: path.slice(0, 80) }
+            metadata: { method: method || 'GET' }
         });
     }
 
@@ -263,11 +233,7 @@ window.DataSharing = (function () {
         })
             .then(function (r) { return r.json(); })
             .then(function (data) {
-                var ds = data.data_sharing || {};
-                _config = ds;
-                _enabled = !!ds.enabled;
-                if (_enabled && !_flushTimer) startFlushTimer();
-                return ds;
+                return applyConfig(data.data_sharing || {});
             });
     }
 
@@ -279,9 +245,7 @@ window.DataSharing = (function () {
         })
             .then(function (r) { return r.json(); })
             .then(function (data) {
-                var ds = data.data_sharing || {};
-                _config = ds;
-                return ds;
+                return applyConfig(data.data_sharing || {});
             });
     }
 
@@ -311,12 +275,7 @@ window.DataSharing = (function () {
         setLogRetentionDays: setLogRetentionDays,
         setLocalLogRetentionDays: setLocalLogRetentionDays,
         getConfig: getConfig,
-        refreshConfig: function() {
-            return fetchConfig().then(function(config) {
-                if (isEnabled() && !_flushTimer) startFlushTimer();
-                return config;
-            });
-        },
+        refreshConfig: fetchConfig,
         isEnabled: isEnabled,
         featureFromPath: featureFromPath
     };

@@ -1,4 +1,4 @@
-Django==5.2.18
+Django==5.2.20
 waitress
 PyYAML
 certifi>=2026.10.19
