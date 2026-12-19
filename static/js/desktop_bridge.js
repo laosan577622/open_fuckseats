@@ -324,6 +324,66 @@
         return result;
     };
 
+    // WebView2 在部分提权进程中会忽略 HTML 文件选择请求。桌面端直接用系统对话框，
+    // 选定的文件只交给本机接口生成预览，写入班级仍由页面上的确认操作触发。
+    const bindExcelPicker = (input, { hint, onPreview, signal }) => {
+        const form = input?.form;
+        const submit = form?.querySelector('button[type="submit"]');
+        const root = form?.closest('.options-shell');
+        if (APP_SHELL !== 'webview' || input?.type !== 'file' || !form?.hasAttribute('action')
+            || !submit || !root || !hint) return null;
+
+        let enabled = false;
+        const enable = () => {
+            if (enabled || typeof window.pywebview?.api?.upload_local_file !== 'function'
+                || input.files.length || submit.disabled) return;
+            enabled = true;
+            submit.disabled = true;
+            submit.style.display = 'none';
+            input.required = false;
+            hint.textContent = '选择文件后自动生成预览，确认导入后才会修改班级。';
+        };
+        const pick = async () => {
+            if (root.inert) return;
+            const previousHint = hint.textContent;
+            root.inert = true;
+            hint.textContent = '正在选择并读取文件...';
+            try {
+                const result = await uploadLocalFile(form.getAttribute('action'), {
+                    csrf: form.elements.namedItem('csrfmiddlewaretoken')?.value || '',
+                    fieldName: input.name,
+                    acceptExtensions: input.accept,
+                });
+                if (result?.status === 'cancelled') {
+                    hint.textContent = previousHint;
+                    return;
+                }
+                const data = result?.response;
+                if (data?.status !== 'ready' || !data.file_id) {
+                    throw new Error(data?.message || '没有读取到文件，请重新选择');
+                }
+                await onPreview(data, result.filename);
+                hint.textContent = data.message || '';
+            } catch (error) {
+                hint.textContent = error?.message || '文件读取失败，请重新选择';
+            } finally {
+                root.inert = false;
+            }
+        };
+        const tryPick = () => {
+            enable();
+            if (!enabled) return false;
+            pick();
+            return true;
+        };
+        form.addEventListener('click', (event) => {
+            if (event.target.closest('.student-import-file-group') && tryPick()) event.preventDefault();
+        }, { signal });
+        window.addEventListener('pywebviewready', enable, { signal });
+        enable();
+        return tryPick;
+    };
+
     const importSeatsFile = async (url, options = {}) => {
         return uploadLocalFile(url, {
             ...options,
@@ -338,6 +398,7 @@
         saveExportsToDirectory,
         importSeatsFile,
         uploadLocalFile,
+        bindExcelPicker,
         parseAcceptExtensions: (raw) => normalizeAcceptExtensions(raw)
     };
 })();

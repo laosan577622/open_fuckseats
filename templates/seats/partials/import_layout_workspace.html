@@ -1,6 +1,7 @@
 <section class="options-workspace">
     <div class="options-shell" id="import-layout-root"
         data-classroom-id="{{ classroom.pk }}"
+        data-can-discard="1"
         data-import-url="{% url 'import_layout_excel' classroom.pk %}"
         data-back-url="{% url 'classroom_detail' classroom.pk %}?cloud_sync=import-return">
         <h1 class="options-title">导入座位表（Excel）</h1>
@@ -25,7 +26,7 @@
                             <button type="submit" class="btn btn-primary" id="seat-layout-upload-btn">上传并识别</button>
                         </div>
                     </form>
-                    <div class="options-hint" id="layout-import-hint"></div>
+                    <div class="options-hint" id="layout-import-hint" role="status" aria-live="polite"></div>
                 </div>
 
                 <div class="panel-card options-card" id="seat-layout-config" style="display: none;">

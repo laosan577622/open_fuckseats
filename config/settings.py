@@ -1,11 +1,13 @@
 import os
+import sys
 from pathlib import Path
 
-from app_paths import database_path, is_frozen, plugin_directories
+from app_paths import database_path, is_frozen, plugin_directories, resource_root
 from database_security import database_encryption_enabled
 from instance_secret import get_instance_secret
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+_WINDOWS_BUNDLE = is_frozen() and sys.platform.startswith('win')
+BASE_DIR = resource_root() if _WINDOWS_BUNDLE else Path(__file__).resolve().parent.parent
 APP_SHELL = os.getenv('FUCKSEATS_APP_SHELL', 'browser').strip() or 'browser'
 SECRET_KEY = get_instance_secret()
 DEBUG = not is_frozen() and APP_SHELL != 'webview'
@@ -45,8 +47,8 @@ ROOT_URLCONF = 'config.urls'
 TEMPLATES = [
     {
         'BACKEND': 'django.template.backends.django.DjangoTemplates',
-        'DIRS': [BASE_DIR / 'templates'],
-        'APP_DIRS': True,
+        'DIRS': [] if _WINDOWS_BUNDLE else [BASE_DIR / 'templates'],
+        'APP_DIRS': not _WINDOWS_BUNDLE,
         'OPTIONS': {
             'context_processors': [
             'django.template.context_processors.request',
@@ -57,6 +59,17 @@ TEMPLATES = [
         },
     },
 ]
+
+# Windows 成品不访问安装目录里的页面文件，也不加载旧版本残留的模板。
+if _WINDOWS_BUNDLE:
+    from _fuckseats_templates import TEMPLATES as _embedded_templates
+
+    TEMPLATES[0]['OPTIONS']['loaders'] = [
+        ('django.template.loaders.cached.Loader', [
+            ('django.template.loaders.locmem.Loader', _embedded_templates),
+            'django.template.loaders.app_directories.Loader',
+        ]),
+    ]
 
 WSGI_APPLICATION = 'config.wsgi.application'
 

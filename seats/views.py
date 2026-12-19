@@ -9995,15 +9995,13 @@ def import_layout_excel(request, pk):
                 os.remove(temp_path)
             return _json_failure(request, 'excel_parse_failed', f'解析失败：{e}', exception=e)
 
+    if action == 'discard':
+        return _discard_excel_import(request)
+
     file_id = request.POST.get('file_id', '').strip()
     if not file_id:
         return _json_failure(request, 'excel_missing_file_id', '缺少文件标识，请重新上传')
-    temp_path = None
-    for ext in ('.xlsx', '.xlsm', '.xls', ''):
-        candidate = os.path.join(_ensure_temp_import_dir(), f'{file_id}{ext}')
-        if os.path.exists(candidate):
-            temp_path = candidate
-            break
+    temp_path = _excel_import_temp_path(file_id)
     if not temp_path:
         return _json_failure(request, 'excel_temp_file_missing', '临时文件已过期，请重新上传')
 
@@ -10062,22 +10060,32 @@ def import_layout_excel_options_page(request, pk):
     })
 
 
-STUDENT_IMPORT_SUFFIXES = {'.xlsx', '.xls', '.xlsm'}
+EXCEL_IMPORT_SUFFIXES = {'.xlsx', '.xls', '.xlsm'}
 STUDENT_IMPORT_PREVIEW_ROW_LIMIT = 200
 STUDENT_IMPORT_PREVIEW_COL_LIMIT = 80
 
 
-def _student_import_temp_path(file_id):
+def _excel_import_temp_path(file_id):
     try:
         normalized_file_id = str(uuid.UUID(str(file_id or '').strip()))
     except (ValueError, TypeError, AttributeError):
         return None
 
-    for suffix in STUDENT_IMPORT_SUFFIXES:
+    for suffix in EXCEL_IMPORT_SUFFIXES:
         candidate = os.path.join(_ensure_temp_import_dir(), f'{normalized_file_id}{suffix}')
         if os.path.exists(candidate):
             return candidate
     return None
+
+
+def _discard_excel_import(request):
+    temp_path = _excel_import_temp_path(request.POST.get('file_id'))
+    if temp_path:
+        try:
+            os.remove(temp_path)
+        except FileNotFoundError:
+            pass
+    return JsonResponse({'status': 'success'})
 
 
 def _serialize_student_import_cell(value):
@@ -10294,10 +10302,7 @@ def import_students(request, pk):
         return _json_failure(request, 'excel_invalid_action', '未知操作')
 
     if action == 'discard':
-        temp_path = _student_import_temp_path(request.POST.get('file_id'))
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
-        return JsonResponse({'status': 'success'})
+        return _discard_excel_import(request)
 
     try:
         pd_module = _require_pandas()
@@ -10309,7 +10314,7 @@ def import_students(request, pk):
         if not excel_file:
             return _json_failure(request, 'excel_missing_file', '请先选择 Excel 文件')
         suffix = os.path.splitext(excel_file.name)[1].lower()
-        if suffix not in STUDENT_IMPORT_SUFFIXES:
+        if suffix not in EXCEL_IMPORT_SUFFIXES:
             return _json_failure(request, 'excel_unsupported_format', '仅支持 .xlsx、.xls、.xlsm 文件')
 
         file_id, temp_path = _save_uploaded_temp_file(excel_file, suffix)
@@ -10326,7 +10331,7 @@ def import_students(request, pk):
             return _json_failure(request, 'excel_parse_failed', f'解析失败：{e}', exception=e)
 
     file_id = request.POST.get('file_id')
-    temp_path = _student_import_temp_path(file_id)
+    temp_path = _excel_import_temp_path(file_id)
     if not temp_path:
         return _json_failure(request, 'excel_temp_file_missing', '临时文件已过期，请重新上传')
 
@@ -10751,10 +10756,7 @@ def import_classroom_group_students(request, pk):
     if action not in {'upload', 'preview', 'confirm', 'discard'}:
         return _json_failure(request, 'excel_invalid_action', '未知操作')
     if action == 'discard':
-        temp_path = _student_import_temp_path(request.POST.get('file_id'))
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
-        return JsonResponse({'status': 'success'})
+        return _discard_excel_import(request)
 
     try:
         pd_module = _require_pandas()
@@ -10766,7 +10768,7 @@ def import_classroom_group_students(request, pk):
         if not excel_file:
             return _json_failure(request, 'excel_missing_file', '请先选择 Excel 文件')
         suffix = os.path.splitext(excel_file.name)[1].lower()
-        if suffix not in STUDENT_IMPORT_SUFFIXES:
+        if suffix not in EXCEL_IMPORT_SUFFIXES:
             return _json_failure(request, 'excel_unsupported_format', '仅支持 .xlsx、.xls、.xlsm 文件')
         file_id, temp_path = _save_uploaded_temp_file(excel_file, suffix)
         try:
@@ -10782,7 +10784,7 @@ def import_classroom_group_students(request, pk):
             return _json_failure(request, 'excel_parse_failed', f'解析失败：{exc}', exception=exc)
 
     file_id = request.POST.get('file_id')
-    temp_path = _student_import_temp_path(file_id)
+    temp_path = _excel_import_temp_path(file_id)
     if not temp_path:
         return _json_failure(request, 'excel_temp_file_missing', '临时文件已过期，请重新上传')
     sheet_name = str(request.POST.get('sheet_name', '')).strip() or None
@@ -15240,6 +15242,7 @@ def export_seats_file(request, pk):
 
 def import_seats_file(request, pk):
     classroom = get_object_or_404(Classroom, pk=pk)
+    ajax = _is_ajax_request(request)
     if request.method == 'POST' and request.FILES.get('seats_file'):
         seats_file = request.FILES['seats_file']
         try:
@@ -15249,19 +15252,26 @@ def import_seats_file(request, pk):
             if isinstance(data, dict) and data.get('format') == SDES_FORMAT:
                 staged = _stage_sdes_import(classroom, parse_sdes(raw_bytes), seats_file.name)
                 next_url = reverse('import_sdes', args=[pk]) + '?token=' + staged['token']
-                if _is_ajax_request(request):
+                if ajax:
                     return JsonResponse({'status': 'success', 'next_url': next_url, 'message': '请选择班级和座位表'})
                 return redirect(next_url)
-            import_mode = 'full'
-            before_state = None
-            if not isinstance(data.get('current_state'), dict):
-                before_state = _capture_history_state(classroom)
-                import_mode = 'legacy'
-            resolved_mode = _import_seats_file_payload(classroom, data, request=request)
-            if import_mode == 'legacy' and resolved_mode == 'legacy' and before_state is not None:
-                _push_snapshot_action(request, classroom, before_state, 'import_seats_file')
-        except Exception:
-            pass
+            # 旧版导入会替换班级学生，不能把无关的 JSON 当成空座位表。
+            state = data.get('current_state', data) if isinstance(data, dict) else None
+            if (not isinstance(state, dict) or not isinstance(state.get('classroom'), dict)
+                    or not isinstance(state.get('seats'), list) or not isinstance(state.get('students'), list)):
+                raise ValueError('无效的座位表')
+            with transaction.atomic():
+                before_state = _capture_history_state(classroom) if 'current_state' not in data else None
+                _import_seats_file_payload(classroom, data, request=request)
+                if before_state is not None:
+                    _push_snapshot_action(request, classroom, before_state, 'import_seats_file')
+            if ajax:
+                return JsonResponse({'status': 'success', 'message': '座位表导入完成'})
+        except Exception as exc:
+            if ajax:
+                return _json_failure(request, 'seats_import_failed', '导入失败，请检查座位表文件是否完整、格式是否正确', exception=exc)
+    elif request.method == 'POST' and ajax:
+        return _json_failure(request, 'seats_missing_file', '请先选择座位表文件')
     return redirect('classroom_detail', pk=pk)
 
 

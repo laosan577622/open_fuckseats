@@ -139,6 +139,8 @@
 
 [官网](https://fuckseats.577622.xyz/)会按电脑系统选择对应的安装包，也可以手动下载另一系统的版本。
 
+Windows 安装时可以选择目标文件夹，覆盖升级默认沿用原位置。安装和更新需要管理员权限，日常启动使用当前 Windows 账户。班级数据默认保存在 `%LOCALAPPDATA%\FuckSeats\data`，更换安装位置不会迁移或删除这些数据。
+
 <details>
 <summary><b>软件更新</b></summary>
 
@@ -186,7 +188,7 @@ python run_app.py -dev
 | 启动命令 | 模式 | 说明 |
 | --- | --- | --- |
 | `python run_app.py -dev` | 浏览器调试 | 方便在浏览器里调试；没有自动重载，修改 Python 代码后需要重启 |
-| `python run_app.py` | 桌面窗口 | Windows 会申请管理员权限，并需要 WebView2 Runtime |
+| `python run_app.py` | 桌面窗口 | Windows 需要 WebView2 Runtime，日常启动无需管理员权限 |
 
 两种模式都由 Waitress 提供本地服务。重复启动会提示「已有实例，请使用已打开的不想排座位」，随后退出新启动的进程，不会重复初始化数据库。
 

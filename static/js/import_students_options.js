@@ -666,6 +666,7 @@ window.StudentImportPage = (options = {}) => {
         formData.append('sheet_name', sheetName);
         try {
             const data = await postFormData(formData);
+            if (data.file_id !== currentImportFileId) return;
             applyPreviewData(data);
             setHint('');
         } catch (error) {
@@ -723,7 +724,18 @@ window.StudentImportPage = (options = {}) => {
         else window.location.href = backUrl;
     });
 
+    const pickExcel = window.FuckSeatsDesktop?.bindExcelPicker?.(fileInput, {
+        hint,
+        signal: lifecycle.signal,
+        onPreview: async (data) => {
+            // 确认读到新表后才释放旧表，取消系统对话框时保留原来的列映射。
+            await discardImportFile();
+            applyPreviewData(data);
+        },
+    });
+
     remapBtn?.addEventListener('click', async () => {
+        if (pickExcel?.()) return;
         await discardImportFile();
         resetImport();
         fileInput?.click();

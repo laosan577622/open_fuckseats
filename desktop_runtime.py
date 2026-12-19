@@ -544,15 +544,6 @@ def prepare_windows_update_installer(download_url, version, progress_callback=No
         raise
 
 
-def is_process_elevated():
-    if not is_windows():
-        return False
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except Exception:
-        return False
-
-
 def shell_execute_windows(verb, executable, parameters="", working_directory=None):
     if not is_windows():
         raise RuntimeError("仅支持在 Windows 环境调用 ShellExecuteW。")
@@ -571,22 +562,6 @@ def shell_execute_windows(verb, executable, parameters="", working_directory=Non
     if code <= 32:
         raise OSError(f"ShellExecuteW 执行失败，错误码：{code}")
     return code
-
-
-def relaunch_self_as_admin(entry_script, argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
-
-    if getattr(sys, "frozen", False):
-        executable = Path(sys.executable).resolve()
-        parameters = subprocess.list2cmdline(argv)
-        working_directory = executable.parent
-    else:
-        executable = Path(sys.executable).resolve()
-        script_path = Path(entry_script).resolve()
-        parameters = subprocess.list2cmdline([str(script_path), *argv])
-        working_directory = script_path.parent
-
-    shell_execute_windows("runas", executable, parameters, working_directory)
 
 
 def launch_installer_as_admin(installer_path, installer_args=None):

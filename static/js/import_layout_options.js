@@ -123,11 +123,22 @@ window.LayoutImportPage = (options = {}) => {
         target.innerHTML = html;
     };
 
+    const discardLayoutFile = () => {
+        if (options.fetch || !seatLayoutFileId || !root.dataset.canDiscard || !navigator.sendBeacon) return;
+        const formData = new FormData();
+        formData.append('action', 'discard');
+        formData.append('file_id', seatLayoutFileId);
+        formData.append('csrfmiddlewaretoken', uploadForm.elements.namedItem('csrfmiddlewaretoken')?.value || '');
+        navigator.sendBeacon(importUrl, formData);
+    };
+    window.addEventListener('pagehide', discardLayoutFile, { signal: lifecycle.signal });
+
     const applyPreviewData = (data) => {
         if (!data) return;
         lastPreview = structuredClone(data);
         setTransform(data.layout_transform || seatLayoutTransform, true);
         if (data.file_id) {
+            if (data.file_id !== seatLayoutFileId) discardLayoutFile();
             seatLayoutFileId = data.file_id;
             const fileIdInput = document.getElementById('seat-layout-file-id');
             if (fileIdInput) fileIdInput.value = data.file_id;
@@ -203,6 +214,7 @@ window.LayoutImportPage = (options = {}) => {
         }
         sendImport('preview')
             .then((data) => {
+                if (data.file_id !== seatLayoutFileId) return;
                 applyPreviewData(data);
                 setHint('预览已更新。');
             })
@@ -234,6 +246,15 @@ window.LayoutImportPage = (options = {}) => {
 
     const fileInput = document.getElementById('layout-import-file');
     const fileName = document.getElementById('layout-import-file-name');
+    window.FuckSeatsDesktop?.bindExcelPicker?.(fileInput, {
+        hint,
+        signal: lifecycle.signal,
+        onPreview: (data, filename) => {
+            applyPreviewData(data);
+            if (fileName) fileName.textContent = filename;
+        },
+    });
+
     if (fileInput && fileName) {
         fileInput.addEventListener('change', () => {
             fileName.textContent = fileInput.files?.[0]?.name || '未选择文件';
@@ -243,6 +264,7 @@ window.LayoutImportPage = (options = {}) => {
     if (uploadForm) {
         uploadForm.addEventListener('submit', async (event) => {
             event.preventDefault();
+            discardLayoutFile();
             seatLayoutFileId = null;
             setTransform('none', true);
             setHint('正在上传并识别文件...');
@@ -309,6 +331,7 @@ window.LayoutImportPage = (options = {}) => {
 
             sendImport('confirm', true)
                 .then((data) => {
+                    seatLayoutFileId = null;
                     setHint(`${data.message || '导入成功'}，正在返回...`);
                     setTimeout(() => exitPage(true), 220);
                 })

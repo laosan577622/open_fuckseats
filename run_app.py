@@ -16,7 +16,7 @@ from desktop_access import ReadAccessRequest, forward_read_access_request, read_
 from desktop_instance import DesktopInstanceGuard, ExistingInstanceError
 from desktop_security import desktop_session
 from startup_dialogs import StartupSplash, prompt_read_access, show_message
-from app_paths import is_frozen
+from app_paths import is_frozen, temp_directory
 from secure_env import sanitize_environment
 
 HOST = '127.0.0.1'
@@ -370,6 +370,8 @@ def _start_desktop_window(url, on_ready=None):
     start_kwargs = {'debug': False, 'private_mode': True}
     if sys.platform.startswith('win'):
         start_kwargs['gui'] = 'edgechromium'
+        if is_frozen():
+            start_kwargs['storage_path'] = str(temp_directory() / 'webview2')
 
     try:
         webview.start(_configure_windows_webview, bridge, **start_kwargs)
@@ -377,26 +379,6 @@ def _start_desktop_window(url, on_ready=None):
         if sys.platform.startswith('win'):
             raise RuntimeError(f'启动 WebView 失败，请确认系统已安装 WebView2 Runtime：{exc}') from exc
         raise RuntimeError(f'启动 WebView 失败：{exc}') from exc
-
-
-def _ensure_windows_admin(entry_script, dev_mode, before_relaunch=None):
-    if not sys.platform.startswith('win') or dev_mode:
-        return False
-
-    from desktop_runtime import is_process_elevated, relaunch_self_as_admin
-
-    if is_process_elevated():
-        return False
-
-    if before_relaunch is not None:
-        before_relaunch()
-    print('检测到 Windows 桌面端尚未获得管理员权限，正在重新申请管理员权限...', flush=True)
-    try:
-        relaunch_self_as_admin(entry_script)
-    except Exception as exc:
-        print(f'管理员权限申请失败，本次启动已取消：{exc}', file=sys.stderr, flush=True)
-        show_message(f'管理员权限申请失败，本次启动已取消：{exc}', error=True)
-    return True
 
 
 def _prepare_application(dev_mode):
@@ -452,7 +434,7 @@ def main(argv=None):
         show_message(str(exc), error=True)
         return 1
 
-    # Both guards run before dependencies, database preparation and UAC relaunch.
+    # Acquire both guards before dependencies or database preparation.
     from database_security import DatabaseSecurityError, application_lock
 
     guard = DesktopInstanceGuard()
@@ -476,17 +458,8 @@ def main(argv=None):
         return 1
 
     splash = StartupSplash()
-
-    def release_before_relaunch():
-        # The elevated child must not see the launching parent as an existing app.
-        splash.close()
-        app_lock.release()
-        guard.release()
-
     try:
         splash.show()
-        if _ensure_windows_admin(__file__, options.dev, before_relaunch=release_before_relaunch):
-            return 0
         server_thread = splash.run(lambda: _prepare_application(options.dev))
         if sys.platform.startswith('win'):
             read_access_broker.start(prompt_read_access)

@@ -1,9 +1,22 @@
 [CmdletBinding()]
 param(
-    [string]$InstallDir = 'C:\LaosanApps\fuckseats'
+    [string]$InstallDir
 )
 
 $ErrorActionPreference = 'Stop'
+if (!$InstallDir) {
+    # Try the bundled script's directory, then Inno Setup's uninstall record.
+    $uninstall = 'Microsoft\Windows\CurrentVersion\Uninstall\{E6B5D7C1-A2B3-4C5D-8E9F-1234567890FF}_is1'
+    $candidates = @($PSScriptRoot)
+    foreach ($base in @('HKLM:\SOFTWARE\WOW6432Node', 'HKLM:\SOFTWARE')) {
+        $candidates += Get-ItemPropertyValue -LiteralPath "$base\$uninstall" -Name InstallLocation -ErrorAction SilentlyContinue
+    }
+    $candidates += 'C:\LaosanApps\fuckseats'
+    $InstallDir = $candidates | Where-Object {
+        $_ -and (Test-Path -LiteralPath (Join-Path $_ 'FuckSeats.exe') -PathType Leaf)
+    } | Select-Object -First 1
+    if (!$InstallDir) { throw 'Cannot locate FuckSeats.exe. Specify the installation folder with -InstallDir.' }
+}
 $root = [IO.Path]::GetFullPath($InstallDir)
 $exe = Join-Path $root 'FuckSeats.exe'
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) {

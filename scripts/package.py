@@ -4,6 +4,7 @@ import py_compile
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 
 DB_FILE_MARKERS = {
@@ -78,6 +79,8 @@ OPEN_API_HIDDEN_IMPORTS = (
 )
 
 WINDOWS_HIDDEN_IMPORTS = (
+    '_fuckseats_templates',
+    'django.template.loaders.locmem',
     'clr',
     'pythonnet',
     'clr_loader',
@@ -246,6 +249,24 @@ def _write_staged_release_manifest(stage_dir):
         output.write('\n')
 
 
+def _bundle_windows_templates(stage_dir):
+    """仅在构建暂存区生成模块，由 PyInstaller 收进 EXE 的 PYZ。"""
+    source = Path(stage_dir) / 'templates'
+    templates = {
+        path.relative_to(source).as_posix(): path.read_text(encoding='utf-8')
+        for path in sorted(source.rglob('*'))
+        if path.is_file() and not path.name.startswith('.')
+    }
+    missing = {'base.html', 'seats/index.html', 'seats/welcome.html'} - templates.keys()
+    if missing:
+        raise RuntimeError('缺少启动模板：' + ', '.join(sorted(missing)))
+    modules = Path(stage_dir) / 'embedded'
+    modules.mkdir(exist_ok=True)
+    (modules / '_fuckseats_templates.py').write_text(f'TEMPLATES = {templates!r}\n', encoding='utf-8')
+    print(f'已内置 {len(templates)} 个 Windows 页面模板和图标。', flush=True)
+    return modules
+
+
 def _compile_staged_app_code(stage_dir):
     """为动态发现的 Django 模块保留相邻 .pyc，绝不修改工作区源码。"""
     compiled = 0
@@ -291,7 +312,7 @@ def _verify_compiled_app_payload(dist_dir):
         raise RuntimeError('安装包缺少核心字节码：' + ', '.join(sorted(required_bytecode)))
 
 
-def _verify_frozen_startup(app_path):
+def _verify_frozen_startup(app_path, *, windows_profile=None, expected_classroom_id=None):
     """脱离源码目录验证成品，验证结束后关闭进程并清理隔离数据。"""
     import secrets
     import socket
@@ -317,6 +338,11 @@ def _verify_frozen_startup(app_path):
         }
         env.pop('FUCKSEATS_DATABASE_PATH', None)
         env.pop('FUCKSEATS_DISABLE_DATABASE_ENCRYPTION', None)
+        if windows_profile is not None:
+            # Use a disposable LocalAppData and keep the same test key across upgrades.
+            local_app_data, database_key = windows_profile
+            env.pop('FUCKSEATS_DATA_DIR', None)
+            env.update(LOCALAPPDATA=str(local_app_data), FUCKSEATS_DATABASE_KEY=database_key)
 
         def request(path, payload=None):
             headers = {'Authorization': 'Bearer ' + api_key}
@@ -354,6 +380,14 @@ def _verify_frozen_startup(app_path):
                             raise RuntimeError('成品桌面鉴权验证失败：' + path) from error
                     else:
                         raise RuntimeError('成品内部接口接受了 Open API 凭证：' + path)
+                if expected_classroom_id is not None:
+                    previous = request(f'/open_api/classrooms/{expected_classroom_id}/seats')
+                    names = {seat['student']['name'] for row in previous['matrix']
+                             for seat in row if seat and seat.get('student')}
+                    if names != {'验证甲', '验证乙'}:
+                        raise RuntimeError('覆盖升级后未读取到原有班级和座次')
+                    print('覆盖升级后已读取原有加密班级数据和座次。', flush=True)
+                    return expected_classroom_id
                 with ThreadPoolExecutor(max_workers=4) as pool:
                     created = request('/open_api/tools/execute', {
                         'tool': 'create_classroom', 'arguments': {'name': '成品隔离验证', 'rows': 2, 'cols': 3},
@@ -375,6 +409,7 @@ def _verify_frozen_startup(app_path):
                     for check in read_checks:
                         check.result()
                 print('成品独立启动、桌面鉴权、数据库迁移、并发读取、排座与快照验证通过。', flush=True)
+                return classroom_id
             except Exception as error:
                 log.flush()
                 with open(log_path, 'r', encoding='utf-8', errors='replace') as source:
@@ -454,6 +489,7 @@ def main():
         'tests', 'test', '__tests__', 'tests.py', 'test_*.py', 'tests_*.py',
         '.pytest_cache', '.DS_Store',
         '.env', '.env.*', '*.env', 'instance-secret', 'database-bootstrap.json',
+        '*.pfx', '*.p12', '*.pvk',
     ]
 
     print("正在清理旧构建文件...", flush=True)
@@ -504,6 +540,9 @@ def main():
     staged_font_dir = _stage_startup_font(BASE_DIR, STAGE_DIR)
 
     data_args = ['--add-data', f'{staged_font_dir}{os.pathsep}fonts']
+    if _is_windows():
+        data_args.extend(['--paths', str(_bundle_windows_templates(STAGE_DIR))])
+        staged_data_dirs.pop('templates')
     for data_dir in DATA_DIRS:
         staged_dir = staged_data_dirs.get(data_dir)
         if staged_dir:

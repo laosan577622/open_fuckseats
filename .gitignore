@@ -140,6 +140,10 @@ temp_imports/
 _data_stage/
 _mac_dmg_stage/
 /install/macos/release.env.local
+# Windows 签名只跟踪公开证书
+*.pfx
+*.p12
+*.pvk
 .runtime/
 /backups/
 /locks/
