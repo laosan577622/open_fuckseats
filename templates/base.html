@@ -27,6 +27,8 @@
         }
     </style>
     {% endif %}
+    <link rel="stylesheet" href="{% static 'css/assistants.css' %}?v=2.2">
+    {% if skill_dialog %}<link rel="stylesheet" href="{% static 'css/skill_dialog.css' %}?v=1">{% endif %}
     {% block extra_head %}{% endblock %}
     {% if app_runtime.shell == 'webview' %}
     <link rel="stylesheet" href="{% static 'css/desktop-frame.css' %}?v=2.0">
@@ -226,7 +228,12 @@
     <script src="{% static 'js/effects.js' %}?v=2.2"></script>
     <script src="{% static 'js/desktop_bridge.js' %}?v=3.4.3"></script>
     <script src="{% static 'js/main.js' %}?v=1.17"></script>
-    <script src="{% static 'js/agent-access.js' %}?v=1.0"></script>
+    <script src="{% static 'js/assistants.js' %}?v=2.4"></script>
+    {% if skill_dialog %}
+    {% include 'partials/skill_dialog.html' %}
+    <script src="{% static 'js/skill_dialog.js' %}?v=1"></script>
+    {% endif %}
+    <script src="{% static 'js/agent-access.js' %}?v=2.0"></script>
     <script src="{% static 'js/drop-launch.js' %}?v=1.2"></script>
     <script src="{% static 'js/realtime.js' %}?v=1.2"></script>
 

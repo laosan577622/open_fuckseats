@@ -10,6 +10,7 @@
     var dismissed = Object.create(null);
 
     var SCOPE_COPY = {
+        mcp: { summary: '申请连接 MCP', allow: '允许连接', items: [] },
         full: {
             summary: '申请读取并修改不想排座位的数据',
             items: [
@@ -62,6 +63,7 @@
                 '<p class="agent-access-client"><strong id="agentAccessClient"></strong><span id="agentAccessSummary"></span></p>' +
                 '<p class="agent-access-reason" id="agentAccessReason" hidden></p>' +
                 '<ul class="agent-access-scope" id="agentAccessScope"></ul>' +
+                '<div id="assistant-policy" hidden></div>' +
                 '<fieldset class="agent-access-duration" id="agentAccessDuration">' +
                     '<legend>授权期限</legend>' +
                     '<label><input type="radio" name="agentAccessDuration" value="session" checked> 仅本次运行</label>' +
@@ -83,7 +85,7 @@
         document.getElementById('agentAccessDeny').addEventListener('click', function () { decide('deny'); });
         document.getElementById('agentAccessReadOnly').addEventListener('click', function () { decide('read'); });
         document.getElementById('agentAccessAllow').addEventListener('click', function () {
-            if (current) decide(current.scope === 'full' ? 'full' : 'read');
+            if (current) decide(current.scope);
         });
         return modal;
     }
@@ -101,7 +103,7 @@
 
     function syncDurationNote() {
         var note = document.getElementById('agentAccessNote');
-        if (note) note.textContent = DURATION_COPY[selectedDuration()].note + '写入操作会直接生效，不会再逐项确认；请只允许你正在使用的程序。';
+        if (note) note.textContent = DURATION_COPY[selectedDuration()].note + (current && current.scope === 'mcp' ? '仅允许你刚刚发起的连接。' : '写入操作会直接生效，不会再逐项确认；请只允许你正在使用的程序。');
     }
 
     function setBusy(busy) {
@@ -122,6 +124,11 @@
         reason.textContent = current.reason ? '申请说明：' + current.reason : '';
         var list = document.getElementById('agentAccessScope');
         list.replaceChildren();
+        var policy = document.getElementById('assistant-policy');
+        policy.hidden = current.scope !== 'mcp';
+        modal.classList.toggle('as-authorization', !policy.hidden);
+        list.hidden = !policy.hidden;
+        if (!policy.hidden) window.SeatAssist.policy(policy, current.classrooms || []);
         copy.items.forEach(function (text) {
             var item = document.createElement('li');
             item.textContent = text;
@@ -190,7 +197,8 @@
                 'X-CSRFToken': csrfToken(),
                 'X-Requested-With': 'XMLHttpRequest',
             },
-            body: JSON.stringify({ decision: decision, duration: selectedDuration() }),
+            body: JSON.stringify({ decision: decision, duration: selectedDuration(),
+                policy: decision === 'mcp' ? window.SeatAssist.selection(document.getElementById('assistant-policy')) : undefined }),
         }).then(function (response) {
             return response.json().catch(function () { return {}; }).then(function (data) {
                 return { ok: response.ok, status: response.status, data: data };
@@ -205,7 +213,7 @@
             if (result.ok) window.dispatchEvent(new CustomEvent('fuckseats:agent-access-changed'));
             if (result.ok && typeof window.showToast === 'function') {
                 window.showToast(result.data.authorization === 'granted'
-                    ? '已允许「' + target.client_name + '」' + (result.data.scope === 'full' ? '读取和修改' : '读取') + '，' + (DURATION_COPY[result.data.duration] || DURATION_COPY.session).toast
+                    ? '已允许「' + target.client_name + '」' + (result.data.scope === 'mcp' ? '连接 MCP' : result.data.scope === 'full' ? '读取和修改' : '读取') + '，' + (DURATION_COPY[result.data.duration] || DURATION_COPY.session).toast
                     : '已拒绝「' + target.client_name + '」的访问申请');
             }
             sync(Array.isArray(result.data.requests) ? result.data.requests : queue.slice(1));

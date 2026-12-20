@@ -111,6 +111,7 @@ def _agent_access_payload(state, request):
         'client_name': state['client_name'],
         'requested_scope': state['requested_scope'],
         'scope': state['scope'],
+        **({'policy': state['policy']} if state['scope'] == 'mcp' else {}),
         'read_only': state['scope'] != 'full' if granted else None,
         # 用户确认时选择的期限：session 只在本次运行有效，30d / forever 在应用重启后继续有效。
         'duration': state['duration'],
@@ -140,6 +141,10 @@ def request_agent_access(request):
         return _error_response('授权申请过大', status=413)
     try:
         data = _json_body(request)
+        if data.get('scope') == 'mcp':
+            from .agent_access import mcp_enabled
+            if not mcp_enabled():
+                return _error_response('已关闭外部助手，请在高级设置中开启', status=403)
         state = agent_access_broker.submit(
             data.get('client_name'), data.get('scope') or 'full', data.get('reason') or '',
         )

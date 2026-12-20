@@ -471,6 +471,22 @@ def _stage_startup_font(base_dir, stage_dir):
     return target_dir
 
 
+def _package_mcp(base_dir, dist_dir, build_dir):
+    """图形主程序没有标准流，另行打包控制台入口并验证协议。"""
+    destination = _build_output_path(dist_dir)
+    bin_dir = os.path.join(destination, 'Contents', 'MacOS') if _is_macos() else os.path.dirname(destination)
+    subprocess.check_call([
+        sys.executable, '-m', 'PyInstaller', '--onefile', '--console', '--noconfirm',
+        '--name', 'FuckSeatsMCP', '--distpath', bin_dir, '--specpath', build_dir, '--workpath', build_dir,
+        '--collect-submodules', 'keyring.backends', os.path.join(base_dir, 'mcp_connector.py'),
+    ], cwd=base_dir)
+    binary = os.path.join(bin_dir, 'FuckSeatsMCP.exe' if _is_windows() else 'FuckSeatsMCP')
+    probe = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'
+    answer = subprocess.check_output([binary], input=probe, timeout=45)
+    if not any(x['name'] == 'generate_plans' for x in json.loads(answer)['result']['tools']):
+        raise RuntimeError('MCP 连接程序校验失败')
+
+
 def main():
     _ensure_utf8_stdio()
 
@@ -554,6 +570,7 @@ def main():
 
     try:
         subprocess.check_call(cmd, cwd=BASE_DIR)
+        _package_mcp(BASE_DIR, DIST_DIR, BUILD_DIR)
         removed_unwanted_dirs = _remove_project_backend_payload(DIST_DIR)
         removed_db_files = _remove_embedded_databases(DIST_DIR)
         _verify_compiled_app_payload(DIST_DIR)

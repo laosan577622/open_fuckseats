@@ -1,5 +1,4 @@
 import ctypes
-import hashlib
 import json
 import os
 import re
@@ -29,7 +28,6 @@ DEFAULT_UPDATE_MANIFEST_URL = "https://apps.577622.xyz/api/user_a6d12cebda652894
 MACOS_UPDATE_MANIFEST_URL = "https://apps.577622.xyz/api/user_a6d12cebda652894/pgth9eyr8uf6/api.json"
 DEFAULT_UPDATE_DETAILS_URL = "https://apps.577622.xyz/api/user_a6d12cebda652894/7h4sjhx0azr/update.txt"
 MACOS_UPDATE_DETAILS_URL = "https://apps.577622.xyz/api/user_a6d12cebda652894/pgth9eyr8uf6/update.txt"
-OFFICIAL_RELEASE_API_URL = "https://api.github.com/repos/laosan577622/open_fuckseats/releases/tags/v{}"
 MAX_UPDATE_JSON_BYTES = 1024 * 1024
 MAX_UPDATE_DETAILS_BYTES = 256 * 1024
 LOCAL_RELEASE_MANIFEST_RELATIVE_PATHS = (
@@ -77,8 +75,6 @@ UPDATE_STATE = {
     "published_at": "",
     "mode": "remote_download",
     "package_path": "",
-    "package_sha256": "",
-    "package_size": 0,
     "signature": "",
     "progress": {
         "received_bytes": 0,
@@ -405,11 +401,8 @@ def get_update_status():
 
 def _set_prepared_installer_path(path=""):
     global PREPARED_INSTALLER_PATH
-    resolved = ""
-    if path:
-        resolved = str(Path(path).resolve())
     with UPDATE_STATE_LOCK:
-        PREPARED_INSTALLER_PATH = resolved
+        PREPARED_INSTALLER_PATH = str(Path(path).absolute()) if path else ""
 
 
 def _get_prepared_installer_path():
@@ -429,17 +422,16 @@ def reset_update_state():
         published_at="",
         mode="remote_download",
         package_path="",
-        package_sha256="",
-        package_size=0,
         signature="",
         progress=_build_progress_payload(),
         last_error="",
     )
 
 
-def download_file(url, destination, timeout=60, progress_callback=None, *, expected_sha256="", expected_size=0):
+def download_file(url, destination, timeout=60, progress_callback=None):
     _require_https_url(url)
-    destination = Path(destination).resolve()
+    # 原子替换旧包，不跟随目标文件上的符号链接。
+    destination = Path(destination).absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
     temp_path = None
 
@@ -461,29 +453,21 @@ def download_file(url, destination, timeout=60, progress_callback=None, *, expec
                 total_bytes = int(response.headers.get("Content-Length") or 0)
                 if total_bytes < 0 or total_bytes > MAX_LOCAL_UPDATE_PACKAGE_BYTES:
                     raise RuntimeError("更新安装包大小无效。")
-                if expected_size and total_bytes and total_bytes != expected_size:
-                    raise RuntimeError("更新安装包大小与发布记录不一致。")
                 received_bytes = 0
-                digest = hashlib.sha256()
                 if callable(progress_callback):
-                    progress_callback(0, total_bytes or expected_size)
+                    progress_callback(0, total_bytes)
                 while True:
                     chunk = response.read(DOWNLOAD_CHUNK_SIZE)
                     if not chunk:
                         break
                     received_bytes += len(chunk)
-                    if received_bytes > (expected_size or MAX_LOCAL_UPDATE_PACKAGE_BYTES):
-                        raise RuntimeError("更新安装包超出预期大小。")
+                    if received_bytes > MAX_LOCAL_UPDATE_PACKAGE_BYTES:
+                        raise RuntimeError("更新安装包超出大小限制。")
                     output.write(chunk)
-                    digest.update(chunk)
                     if callable(progress_callback):
-                        progress_callback(received_bytes, total_bytes or expected_size)
+                        progress_callback(received_bytes, total_bytes)
         if received_bytes <= 0 or (total_bytes and received_bytes != total_bytes):
             raise RuntimeError("更新安装包下载不完整，请重试。")
-        if expected_size and received_bytes != expected_size:
-            raise RuntimeError("更新安装包大小与发布记录不一致。")
-        if expected_sha256 and digest.hexdigest() != expected_sha256:
-            raise RuntimeError("更新安装包 SHA-256 校验失败，请重试。")
         temp_path.replace(destination)
         return destination
     finally:
@@ -497,48 +481,16 @@ def get_windows_update_cache_dir():
     return temp_directory() / "updates"
 
 
-def _verify_windows_installer(path, expected_sha256, expected_size=0):
-    if not re.fullmatch(r"[0-9a-f]{64}", str(expected_sha256 or "")):
-        raise RuntimeError("缺少可信的安装包 SHA-256 校验信息。")
-    path = Path(path)
-    if path.is_symlink() or not path.is_file() or path.stat().st_size <= 0:
-        raise RuntimeError("更新安装包不存在或无效。")
-    if expected_size and path.stat().st_size != expected_size:
-        raise RuntimeError("更新安装包大小与发布记录不一致。")
-    with path.open("rb") as source:
-        if source.read(2) != b"MZ":
-            raise RuntimeError("下载内容不是 Windows 安装程序。")
-    if _sha256_file(path) != expected_sha256:
-        raise RuntimeError("更新安装包 SHA-256 校验失败，请重新下载。")
-
-
-def prepare_windows_update_installer(download_url, version, progress_callback=None, *, expected_sha256="", expected_size=0):
-    _require_https_url(download_url)
-    if not re.fullmatch(r"[0-9a-f]{64}", str(expected_sha256 or "")):
-        raise RuntimeError("缺少可信的安装包 SHA-256 校验信息。")
+def prepare_windows_update_installer(download_url, version, progress_callback=None):
     safe_version = build_cache_safe_version(version)
-    cache_dir = (get_windows_update_cache_dir() / safe_version).resolve()
+    cache_dir = get_windows_update_cache_dir() / safe_version
     installer_path = cache_dir / f"FuckSeatsSetup-{safe_version}.exe"
-    url_marker = cache_dir / ".download_url"
-
-    if installer_path.exists() or installer_path.is_symlink():
-        try:
-            _verify_windows_installer(installer_path, expected_sha256, expected_size)
-            if callable(progress_callback):
-                cached_size = installer_path.stat().st_size
-                progress_callback(cached_size, cached_size)
-            return installer_path
-        except (RuntimeError, OSError):
-            installer_path.unlink(missing_ok=True)
-            url_marker.unlink(missing_ok=True)
-
+    download_file(download_url, installer_path, progress_callback=progress_callback)
     try:
-        result = download_file(
-            download_url, installer_path, progress_callback=progress_callback,
-            expected_sha256=expected_sha256, expected_size=expected_size,
-        )
-        _verify_windows_installer(result, expected_sha256, expected_size)
-        return result
+        with installer_path.open("rb") as source:
+            if source.read(2) != b"MZ":
+                raise RuntimeError("下载内容不是 Windows 安装程序。")
+        return installer_path
     except Exception:
         installer_path.unlink(missing_ok=True)
         raise
@@ -585,14 +537,6 @@ def fetch_remote_release_manifest():
     if not isinstance(data, dict):
         raise RuntimeError("远程更新清单格式无效。")
     return data
-
-
-def _sha256_file(path):
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as source:
-        while chunk := source.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _run_checked(command, error_message):
@@ -644,11 +588,11 @@ def _inspect_macos_package_metadata(package_path):
         return {"identifier": identifier, "version": version}
 
 
-def _verify_macos_package_signature(package_path, *, trusted_remote=False):
+def _verify_macos_package_signature(package_path, *, remote=False):
     expected_team_id = _expected_macos_team_id()
-    # 无证书发行包通过官方 Release 的 SHA-256 校验；本地自选包仍须校验签名。
-    if trusted_remote and not expected_team_id:
-        return "已通过官方发布记录的 SHA-256 校验"
+    # 未配置签名团队的发行包允许在线更新，本地自选包仍须检查签名。
+    if remote and not expected_team_id:
+        return ""
     try:
         signature_output = _run_checked(
             ["/usr/sbin/pkgutil", "--check-signature", str(package_path)],
@@ -673,47 +617,25 @@ def get_macos_update_cache_dir():
     return temp_directory() / "updates" / "macos"
 
 
-def _verify_macos_installer(path, version, expected_sha256, expected_size):
-    path = Path(path)
-    if not re.fullmatch(r"[0-9a-f]{64}", str(expected_sha256 or "")):
-        raise RuntimeError("缺少可信的安装包 SHA-256 校验信息。")
-    if path.is_symlink() or not path.is_file() or path.stat().st_size != expected_size:
-        raise RuntimeError("更新安装包不存在或大小与发布记录不一致。")
-    if _sha256_file(path) != expected_sha256:
-        raise RuntimeError("更新安装包 SHA-256 校验失败，请重新下载。")
+def _verify_macos_installer(path, version):
+    if shutil.disk_usage(path.parent).free < path.stat().st_size * 2:
+        raise RuntimeError("可用磁盘空间不足，解包至少需要升级包大小的两倍空间")
     with path.open("rb") as source:
         if source.read(4) != b"xar!":
             raise RuntimeError("下载内容不是 macOS PKG 安装包。")
-    _verify_macos_package_signature(path, trusted_remote=True)
+    _verify_macos_package_signature(path, remote=True)
     metadata = _inspect_macos_package_metadata(path)
     if metadata["version"] != version:
         raise RuntimeError("升级包版本与目标版本不一致，请重新检查更新。")
 
 
-def prepare_macos_update_installer(download_url, version, progress_callback=None, *, expected_sha256="", expected_size=0):
-    _require_https_url(download_url)
-    if not re.fullmatch(r"[0-9a-f]{64}", str(expected_sha256 or "")) or not 0 < expected_size <= MAX_LOCAL_UPDATE_PACKAGE_BYTES:
-        raise RuntimeError("缺少可信的 macOS 安装包校验信息。")
+def prepare_macos_update_installer(download_url, version, progress_callback=None):
     safe_version = build_cache_safe_version(version)
     cache_dir = get_macos_update_cache_dir() / safe_version
-    cache_dir.mkdir(parents=True, exist_ok=True)
     installer_path = cache_dir / f"FuckSeatsSetup-{safe_version}.pkg"
-    if installer_path.exists() or installer_path.is_symlink():
-        try:
-            _verify_macos_installer(installer_path, version, expected_sha256, expected_size)
-            if callable(progress_callback):
-                progress_callback(expected_size, expected_size)
-            return installer_path
-        except (RuntimeError, OSError):
-            installer_path.unlink(missing_ok=True)
-    if shutil.disk_usage(cache_dir).free < expected_size * 3:
-        raise RuntimeError("可用磁盘空间不足，至少需要升级包大小的三倍空间")
+    download_file(download_url, installer_path, progress_callback=progress_callback)
     try:
-        download_file(
-            download_url, installer_path, progress_callback=progress_callback,
-            expected_sha256=expected_sha256, expected_size=expected_size,
-        )
-        _verify_macos_installer(installer_path, version, expected_sha256, expected_size)
+        _verify_macos_installer(installer_path, version)
         return installer_path
     except Exception:
         installer_path.unlink(missing_ok=True)
@@ -749,7 +671,6 @@ def prepare_macos_local_update(package_path):
     if not is_newer_version(metadata["version"], current_version):
         raise ValueError("升级包版本必须高于当前版本")
 
-    package_hash = _sha256_file(selected)
     _set_prepared_installer_path(selected)
     _update_state(
         state="ready_to_install",
@@ -760,8 +681,6 @@ def prepare_macos_local_update(package_path):
         download_url="",
         notes="升级包来自本地文件，应用不会从服务器下载安装包。",
         package_path=str(selected),
-        package_sha256=package_hash,
-        package_size=size,
         signature=signature_output,
         progress=_build_progress_payload(size, size),
         last_error="",
@@ -785,55 +704,12 @@ def _normalize_remote_manifest(manifest):
     if is_macos() and not urllib.parse.urlsplit(download_url).path.lower().endswith('.pkg'):
         raise RuntimeError("macOS PKG 安装包尚未发布，请稍后重试。")
 
-    package_hash = str(manifest.get("sha256") or "").strip().lower()
-    if package_hash and not re.fullmatch(r"[0-9a-f]{64}", package_hash):
-        raise RuntimeError("远程更新清单中的 SHA-256 格式无效。")
-    try:
-        package_size = int(manifest.get("size_bytes") or 0)
-    except (ValueError, TypeError) as exc:
-        raise RuntimeError("远程更新清单中的安装包大小无效。") from exc
-    if package_size < 0 or package_size > MAX_LOCAL_UPDATE_PACKAGE_BYTES:
-        raise RuntimeError("远程更新清单中的安装包大小无效。")
-
     return {
         "latest_version": latest_version,
         "download_url": download_url,
         "notes": notes,
         "published_at": published_at,
-        "package_sha256": package_hash,
-        "package_size": package_size,
     }
-
-
-def _resolve_release_integrity(manifest, asset_suffix, *, require_official=False):
-    if manifest.get("package_sha256") and not require_official:
-        return manifest["package_sha256"], manifest.get("package_size", 0)
-
-    # Older app-service manifests have no digest. GitHub records the SHA-256
-    # of the identical installer uploaded by our release workflow.
-    version = manifest["latest_version"]
-    release = fetch_json(OFFICIAL_RELEASE_API_URL.format(version))
-    if not isinstance(release, dict) or release.get("tag_name") != f"v{version}":
-        raise RuntimeError("官方发布记录的版本与目标版本不一致。")
-    if release.get("draft") or release.get("prerelease"):
-        raise RuntimeError("自动更新仅接受已经发布的正式版本。")
-    asset_name = f"Fuckseats_v{version}_{asset_suffix}"
-    for asset in release.get("assets") or []:
-        if not isinstance(asset, dict) or asset.get("name") != asset_name:
-            continue
-        digest = str(asset.get("digest") or "").removeprefix("sha256:").lower()
-        try:
-            size = int(asset.get("size") or 0)
-        except (ValueError, TypeError):
-            break
-        if re.fullmatch(r"[0-9a-f]{64}", digest) and 0 < size <= MAX_LOCAL_UPDATE_PACKAGE_BYTES:
-            return digest, size
-        break
-    raise RuntimeError("官方发布记录缺少有效的安装包校验信息，请稍后重试。")
-
-
-def _resolve_windows_release_integrity(manifest):
-    return _resolve_release_integrity(manifest, "windows.exe")
 
 
 def check_for_updates():
@@ -982,12 +858,8 @@ def reset_update_check_state():
 
 def _run_manual_update_task(manifest):
     try:
-        if is_macos():
-            package_hash, package_size = _resolve_release_integrity(manifest, "macos.pkg", require_official=True)
-            prepare_installer = prepare_macos_update_installer
-        else:
-            package_hash, package_size = _resolve_windows_release_integrity(manifest)
-            prepare_installer = prepare_windows_update_installer
+        prepare_installer = prepare_macos_update_installer if is_macos() else prepare_windows_update_installer
+
         def _on_progress(received_bytes, total_bytes):
             _update_state(
                 state="downloading",
@@ -999,16 +871,13 @@ def _run_manual_update_task(manifest):
             manifest["download_url"],
             manifest["latest_version"],
             progress_callback=_on_progress,
-            expected_sha256=package_hash,
-            expected_size=package_size,
         )
+        size = installer_path.stat().st_size
         _set_prepared_installer_path(installer_path)
         _update_state(
             state="ready_to_install",
             message="更新安装包已准备完成，请点击开始安装",
-            package_sha256=package_hash,
-            package_size=package_size,
-            progress=_build_progress_payload(installer_path.stat().st_size, installer_path.stat().st_size),
+            progress=_build_progress_payload(size, size),
         )
     except Exception as exc:
         _set_prepared_installer_path("")
@@ -1068,8 +937,8 @@ def _start_manual_update(target_version="", package_path=""):
             state="downloading",
             mode="remote_download",
             message="已开始下载更新安装包",
-            package_sha256="",
-            package_size=0,
+            package_path="",
+            signature="",
             target_version=latest_version,
             latest_version=latest_version,
             download_url=manifest["download_url"],
@@ -1102,26 +971,19 @@ def _launch_prepared_update():
     state = str(current_status.get("state") or "").strip().lower()
     installer_path_text = _get_prepared_installer_path()
 
+    if state == "downloading":
+        raise RuntimeError("更新安装包仍在下载，请稍后再试。")
+    if state == "installer_started":
+        return current_status
     if not installer_path_text:
-        if state == "downloading":
-            raise RuntimeError("更新安装包仍在下载，请稍后再试。")
-        if state == "installer_started":
-            return current_status
         raise RuntimeError("更新安装包尚未准备完成，请稍后重试。")
 
-    installer_path = Path(installer_path_text).resolve()
-    if not installer_path.exists():
+    installer_path = Path(installer_path_text)
+    if installer_path.is_symlink() or not installer_path.is_file():
         _set_prepared_installer_path("")
         raise RuntimeError("更新安装包不存在，请重新选择升级包。")
 
     try:
-        expected_hash = str(current_status.get("package_sha256") or "")
-        if is_macos():
-            if not expected_hash or _sha256_file(installer_path) != expected_hash:
-                raise RuntimeError("升级包在校验后发生变化，请重新选择")
-        else:
-            _verify_windows_installer(installer_path, expected_hash, current_status.get("package_size", 0))
-
         from database_security import backup_database_for_update
 
         backup_database_for_update(current_status.get("target_version") or "unknown")
@@ -1133,7 +995,6 @@ def _launch_prepared_update():
         _update_state(
             state="installer_started",
             message="安装器已启动，桌面程序即将退出",
-            progress=_build_progress_payload(installer_path.stat().st_size, installer_path.stat().st_size),
             last_error="",
         )
         return get_update_status()

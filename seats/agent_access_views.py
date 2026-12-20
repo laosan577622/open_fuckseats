@@ -4,6 +4,7 @@ import json
 from django.http import JsonResponse
 from django.views.decorators.http import require_GET, require_POST
 
+from .models import Classroom
 from .open_api import realtime
 from .open_api.agent_access import agent_access_broker
 
@@ -15,6 +16,8 @@ def pending_payload():
             'client_name': item['client_name'],
             'reason': item['reason'],
             'scope': item['requested_scope'],
+            **({'classrooms': list(Classroom.objects.values('id', 'name'))}
+               if item['requested_scope'] == 'mcp' else {}),
         }
         for item in agent_access_broker.pending()
     ]
@@ -25,7 +28,7 @@ def grants_payload():
         {
             'id': item['request_id'],
             'client_name': item['client_name'],
-            'scope': item['scope'],
+            'scope': item['scope'], 'policy': item['policy'],
             'duration': item['duration'],
             'granted_at': item['granted_at'],
             'expires_at': item['expires_at'],
@@ -48,7 +51,7 @@ def decide(request, request_id):
     except (ValueError, UnicodeDecodeError):
         return JsonResponse({'status': 'error', 'message': '请求格式错误'}, status=400)
     try:
-        state = agent_access_broker.decide(request_id, data.get('decision'), data.get('duration') or 'session')
+        state = agent_access_broker.decide(request_id, data.get('decision'), data.get('duration') or 'session', data.get('policy'))
     except LookupError as exc:
         return JsonResponse({'status': 'error', 'message': str(exc), 'requests': pending_payload()}, status=404)
     except ValueError as exc:

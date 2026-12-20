@@ -211,6 +211,8 @@ def require_open_api_auth(view_func):
             state = agent_access_state(request)
             if state is None or state['authorization'] != 'granted':
                 return apply_open_api_browser_headers(request, agent_access_error(state))
+            if state['scope'] == 'mcp':
+                return JsonResponse({'error': '此凭证仅能访问 MCP', 'code': 'MCP_ONLY'}, status=403)
             request.open_api_read_only = state['scope'] != 'full'
             request.open_api_client_name = state['client_name']
             request.open_api_agent_access = True

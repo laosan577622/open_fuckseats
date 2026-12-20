@@ -36,6 +36,7 @@
     }
 
     function render(grants) {
+        grants = (grants || []).filter(function (g) { return g.scope !== 'mcp'; });
         if (!Array.isArray(grants) || !grants.length) {
             message('暂无已授权的程序。');
             return;

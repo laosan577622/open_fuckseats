@@ -1,0 +1,104 @@
+/* 仅在首页符合推荐条件时和外部助手设置中加载。 */
+#skill-open {
+    width: 100%;
+    font-family: inherit;
+    border: 0;
+    cursor: pointer;
+    background-color: transparent;
+}
+#skill-open:hover { background-color: var(--fill-hover); }
+.skill-dialog {
+    --skill-rgb: var(--primary-color-rgb, 10, 89, 247);
+    width: min(440px, calc(100vw - 32px));
+    max-width: none;
+    max-height: calc(100% - 32px);
+    margin: auto;
+    border: 0;
+    border-radius: var(--radius-xl, 28px);
+    padding: 0 32px 28px;
+    overflow: auto;
+    overscroll-behavior: contain;
+    text-align: center;
+    color: var(--ink);
+    background: var(--surface-raised);
+    box-shadow: 0 32px 96px rgba(13, 34, 69, .23), 0 8px 24px rgba(13, 34, 69, .09);
+}
+.skill-dialog::backdrop {
+    background: rgba(20, 33, 56, .28);
+    -webkit-backdrop-filter: blur(9px) saturate(115%);
+    backdrop-filter: blur(9px) saturate(115%);
+}
+.skill-art {
+    display: block;
+    width: calc(100% + 64px);
+    height: auto;
+    aspect-ratio: 5 / 2;
+    object-fit: cover;
+    margin: 0 -32px 24px;
+}
+.skill-close {
+    position: absolute;
+    top: 16px;
+    right: 16px;
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    border: 0;
+    border-radius: 50%;
+    color: #363432;
+    background: rgba(255, 255, 255, .68);
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px);
+    cursor: pointer;
+}
+.skill-close:hover { background: white; }
+.skill-dialog [hidden] { display: none; }
+.skill-dialog button:focus-visible, .skill-dialog summary:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 3px;
+}
+#skill-title { margin: 0; font-size: 22px; font-weight: 700; line-height: 1.35; letter-spacing: -.02em; outline: none; }
+.skill-copy p { margin: 0; text-wrap: balance; }
+#skill-description { white-space: pre-line; margin-top: 10px; color: var(--ink-secondary); font-size: 14px; line-height: 1.65; }
+#skill-example {
+    margin: 18px auto;
+    width: fit-content;
+    max-width: 100%;
+    padding: 10px 16px;
+    background: var(--brand-tint);
+    color: var(--brand-text);
+    border-radius: 18px 18px 5px 18px;
+    font-size: 14px;
+    line-height: 22px;
+}
+[data-theme="dark"] #skill-example { color: #a9ccff; }
+#skill-note, #skill-backup { margin-top: 16px; font-size: 12px; color: var(--ink-secondary); line-height: 1.6; }
+#skill-backup summary { cursor: pointer; }
+#skill-backup p { margin-top: 5px; user-select: text; overflow-wrap: anywhere; }
+.skill-actions { display: flex; gap: 12px; margin-top: 22px; }
+.skill-actions .btn { flex: 1; font-size: 15px; font-weight: 600; min-height: 42px; padding: 10px 12px; }
+.skill-actions .btn-primary { box-shadow: 0 5px 12px rgba(var(--skill-rgb), .16); }
+.skill-actions .btn-primary:disabled { opacity: .7; cursor: progress; }
+.skill-dialog[data-state="error"] #skill-description { color: var(--danger); }
+
+@media (prefers-reduced-motion: no-preference) {
+    .skill-dialog[open] { animation: skill-show .34s cubic-bezier(.16, 1, .3, 1); }
+    .skill-dialog[open]::backdrop { animation: skill-fade .2s ease; }
+    @keyframes skill-show { from { opacity: 0; transform: translateY(14px) scale(.95); } }
+    @keyframes skill-fade { from { opacity: 0; } }
+}
+@media (max-width: 480px) {
+    .skill-dialog { padding: 0 20px 22px; }
+    .skill-art { width: calc(100% + 40px); margin-inline: -20px; }
+    .skill-actions .btn { min-height: 44px; }
+}
+@media (max-height: 540px) {
+    .skill-art { margin-bottom: 16px; }
+    #skill-example { display: none; }
+}
+@media (max-height: 430px) {
+    .skill-dialog { width: min(360px, calc(100vw - 32px)); padding-bottom: 16px; }
+    .skill-art { margin-bottom: 12px; }
+    #skill-note, .skill-actions { margin-top: 12px; }
+}

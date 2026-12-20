@@ -6,6 +6,9 @@ import sys
 
 def main():
     """Run administrative tasks."""
+    if sys.argv[1:2] == ['open_api_mcp']:
+        from mcp_connector import main as connect
+        return connect(sys.argv[2:])
     os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings')
     if not any(str(arg).strip().lower() == 'test' for arg in sys.argv[1:]):
         from database_security import prepare_desktop_database

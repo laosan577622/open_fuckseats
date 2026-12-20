@@ -1,0 +1,182 @@
+{% extends 'base.html' %}
+{% load static %}
+{% block title %}{{ title }} - 不想排座位{% endblock %}
+{% block body_class %}assistant-page{% endblock %}
+{% block back_href %}{% if parent %}/assistants/{{ parent }}/{% if section == 'diagnostics' and advanced %}?advanced=1{% endif %}{% elif room_id %}/classroom/{{ room_id }}/{% else %}/settings/#assistants{% endif %}{% endblock %}
+{% block back_label %}{% if parent %}返回{% elif room_id %}返回教室{% else %}外部助手{% endif %}{% endblock %}
+{% block extra_head %}<link rel="stylesheet" href="{% static 'css/settings.css' %}?v=3.1">{% endblock %}
+{% block content %}
+<div class="as-page" data-section="{{ section }}" data-plan="{{ plan_key }}" data-client="{{ client }}" data-advanced="{{ advanced|yesno:'1,0' }}">
+    <header class="as-head">
+        <h1>{{ title }}</h1>
+        {% if section == 'connect' and not client %}<a class="btn btn-secondary" href="/assistants/diagnostics/">连接诊断</a>{% endif %}
+        {% if not plan_key and section == 'plans' %}
+        <div class="as-actions"><a class="btn btn-secondary" href="/assistants/history/">操作记录</a>
+        <a class="btn btn-primary" href="/assistants/generate/?classroom={{ room_id }}">生成方案</a></div>
+        {% endif %}
+        {% if plan_key %}<div id="as-actions" class="as-actions"></div>{% endif %}
+    </header>
+    <p id="as-feedback" role="status" hidden></p>
+    {% if section == 'generate' %}
+        <form id="as-generate" class="settings-list">
+            <div class="settings-list-group">
+                <label class="settings-row">班级
+                    <select required name="classroom">
+                        <option value="">选择班级</option>
+                        {% for room in rooms %}<option value="{{ room.pk }}" {% if room_id == room.pk|stringformat:"s" %}selected{% endif %}>{{ room.name }}</option>{% endfor %}
+                    </select>
+                </label>
+                <label class="settings-row">排座方式
+                    <select name="strategy">
+                        <option value="random">随机排座</option><option value="minimal_moves">尽量减少移动</option>
+                        <option value="student_id">按学号</option><option value="score_first">高分靠前</option>
+                        <option value="score_balanced">成绩互补</option><option value="group_balanced">小组均衡</option>
+                        <option value="subject_champion">单科王同桌</option>
+                    </select>
+                </label>
+                <label class="settings-row">候选数量
+                    <select name="count"><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option></select>
+                </label>
+                <label class="settings-row">同桌偏好
+                    <select name="pairs"><option value="">沿用教室偏好</option><option value="avoid">尽量更换同桌</option>
+                    <option value="complementary">成绩互补</option><option value="similar">成绩接近</option></select>
+                </label>
+            </div>
+            <div class="as-actions"><button class="btn btn-primary" type="submit">生成预览</button>
+            <span class="as-note">保留固定座位与班级约束，确认后生效。</span></div>
+        </form>
+    {% elif section == 'connect' %}
+      {% if not client %}
+        <div class="settings-list-group">
+        {% for key, label in clients.items %}
+            <a class="settings-row as-link" href="/assistants/connect/{{ key }}/">{{ label }}</a>
+        {% endfor %}
+        </div>
+      {% else %}
+        <div class="settings-list">
+            <div class="settings-list-group">
+                <div class="settings-row"><div class="settings-row-main"><label>本机连接配置</label>
+                <span class="settings-row-desc">
+                    {% if client == 'workbuddy' %}在 WorkBuddy 的「连接器 → 自定义连接器」中添加 MCP，合并配置后确认信任。
+                    {% elif client == 'doubao' %}在桌面端选择「本地电脑」，打开「插件 → 添加 → 新建自定义连接器」，选择 STDIO。
+                    {% elif client == 'antigravity' %}桌面版、IDE 和 CLI 共用全局配置。保存后在 MCP Servers 中重新加载服务。
+                    {% else %}首次读取班级时，请在本应用中选择访问权限。{% endif %}
+                </span></div>
+                <button type="button" class="btn btn-secondary" data-as-copy="as-snippet">复制配置</button></div>
+                <div class="settings-row">
+                    <div class="settings-row-main">
+                        <label>让 AI 帮你接入</label>
+                        <span class="settings-row-desc">含本机路径，并请 AI 将排座偏好写入全局规则和长期记忆。</span>
+                    </div>
+                    <span id="as-connection-prompt" data-brand-about hidden>{{ connection_prompt }}</span>
+                    <button type="button" class="btn btn-primary" data-as-copy="as-connection-prompt">复制提示词</button>
+                </div>
+                <div class="settings-row">
+                    <div class="settings-row-main"><label>{% if advanced %}扩展工具 · 30 项{% else %}常用工具 · 20 项{% endif %}</label>
+                    <span class="settings-row-desc">扩展工具提供新建班级、移动、交换等单步操作，沿用当前授权。</span></div>
+                    <a class="btn btn-secondary" href="?advanced={% if advanced %}0{% else %}1{% endif %}">{% if advanced %}切换为常用{% else %}启用扩展工具{% endif %}</a>
+                </div>
+                {% if connector_fields %}
+                <span id="as-snippet" data-brand-about hidden>{{ snippet }}</span>
+                {% else %}
+                <pre class="as-code" id="as-snippet" data-brand-about>{{ snippet }}</pre>
+                {% endif %}
+            </div>
+            {% if connector_fields %}
+            <div class="settings-list-group">
+                <div class="settings-row"><span class="settings-row-desc">按顺序逐个添加参数，路径无需额外加引号，环境变量留空。</span></div>
+                {% for label, value in connector_fields %}
+                <div class="settings-row as-connector-field">
+                    <div class="settings-row-main">
+                        <label>{{ label }}</label>
+                        <code id="as-field-{{ forloop.counter }}" data-brand-about>{{ value }}</code>
+                    </div>
+                    <button type="button" class="btn btn-secondary" data-as-copy="as-field-{{ forloop.counter }}"
+                            aria-label="复制{{ label }}">复制</button>
+                </div>
+                {% endfor %}
+            </div>
+            {% endif %}
+            {% if can_install %}
+            <div class="settings-list-group">
+                <div class="settings-row">
+                    <div class="settings-row-main"><label>自动配置</label><span class="settings-row-desc" id="as-path" data-brand-about>只更改当前用户配置中的 fuckseats 服务项。</span></div>
+                    <button class="btn btn-primary" data-as="preview">预览更改</button>
+                </div>
+                <div class="settings-row" id="as-install" hidden>
+                    <span id="as-change"></span>
+                    <button class="btn btn-primary" data-as="install">确认写入</button>
+                </div>
+            </div>
+            {% endif %}
+            <a class="settings-row as-link" href="/assistants/diagnostics/?client={{ client }}&amp;advanced={{ advanced|yesno:'1,0' }}">测试连接</a>
+        </div>
+      {% endif %}
+    {% elif section == 'clients' or section == 'access' %}
+      {% if grant %}
+        {{ grant.policy|json_script:"as-scope" }}{{ choices|json_script:"as-rooms" }}
+        <div class="settings-list-group">
+            <div class="settings-row"><div id="as-policy-form"></div></div>
+            <div class="settings-row"><span>保存后对后续调用立即生效</span><button class="btn btn-primary" data-as="policy" data-id="{{ grant.request_id }}">保存权限</button></div>
+        </div>
+      {% else %}
+        <div class="settings-list-group">
+        {% for g in grants %}
+          {% if section == 'access' %}<a class="settings-row as-link" href="/assistants/access/{{ g.request_id }}/">{% else %}<div class="settings-row">{% endif %}
+            <div class="settings-row-main">
+                <label>{{ g.client_name }}</label>
+                <span class="settings-row-desc">{% if g.policy.mode == 'auto' %}自动执行{% elif g.policy.mode == 'confirm' %}确认后修改{% elif g.policy.mode == 'plan' %}生成方案{% else %}仅查看{% endif %}
+                · {% if g.policy.classrooms == None %}所有班级{% else %}{{ g.policy.classrooms|length }} 个班级{% endif %}
+                · {% if g.duration == 'session' %}本次运行{% elif g.duration == 'forever' %}永久{% else %}30 天{% endif %}</span>
+            </div>
+          {% if section == 'access' %}</a>{% else %}
+            <a class="btn btn-secondary" href="/assistants/access/{{ g.request_id }}/">权限</a>
+            <button class="btn btn-secondary as-danger" data-as="revoke" data-id="{{ g.request_id }}">断开连接</button></div>
+          {% endif %}
+        {% empty %}
+            <div class="settings-row"><span>暂无授权</span><a class="btn btn-primary" href="/assistants/connect/">连接 AI 客户端</a></div>
+        {% endfor %}
+        </div>
+      {% endif %}
+    {% elif section == 'diagnostics' %}
+        <div class="settings-list-group">
+            <div class="settings-row"><span>本机授权服务</span><span>{% if enabled %}已开启{% else %}已关闭{% endif %}</span></div>
+            <div class="settings-row"><div class="settings-row-main"><label>{% if client_name %}{{ client_name }} · {% endif %}连接程序</label><span class="settings-row-desc">检测本机程序和{% if advanced %}扩展{% else %}常用{% endif %}工具，客户端授权需在首次调用时确认。</span></div><button class="btn btn-primary" data-as="diagnose">运行检测</button></div>
+            <a class="settings-row as-link" href="/assistants/clients/">查看已授权客户端</a>
+        </div>
+    {% elif section == 'advanced' %}
+        <div class="settings-list-group">
+            <div class="settings-row"><div class="settings-row-main"><label>允许本机 MCP 连接</label>
+            <span class="settings-row-desc">关闭会暂停所有 MCP 调用，已授权记录将保留。</span></div>
+            <button class="btn btn-secondary" data-as="toggle" data-next="{% if enabled %}0{% else %}1{% endif %}">{% if enabled %}关闭服务{% else %}开启服务{% endif %}</button></div>
+            <div class="settings-row"><div class="settings-row-main"><label>本地保留时间</label><span class="settings-row-desc">未保存草稿保留 7 天，普通操作记录保留 90 天。手动保存的方案不会自动清理。</span></div></div>
+        </div>
+    {% elif plan_key %}
+        {{ bundle|json_script:"as-bundle" }}{{ names|json_script:"as-names" }}{{ room_names|json_script:"as-room-names" }}
+        <div id="as-plan-root" data-brand-about></div>
+    {% else %}
+        <div class="settings-list-group" id="as-records">
+        {% for job in records %}
+            <div class="settings-row">
+                <div class="settings-row-main">
+                    <label>{{ job.title }}{% if job.pinned %} · 已保存{% endif %}</label>
+                    <span class="settings-row-desc">{{ job.client }} · {{ job.time|date:"Y-m-d H:i:s" }}
+                    {% for pk,name in room_lookup.items %}{% if pk in job.classroom_ids %} · {{ name }}{% endif %}{% endfor %}</span>
+                    {% if job.error %}<span class="settings-row-desc as-danger">{{ job.error }}</span>{% endif %}
+                </div>
+                <span class="as-state">{{ job.state_label }}{% if job.state == 'running' %} {{ job.progress }}%{% endif %}</span>
+                {% if job.state == 'running' %}<button class="btn btn-secondary" data-as="cancel" data-id="{{ job.operation_id }}">停止</button>
+                {% elif job.preview_url %}<a class="btn btn-secondary" href="{{ job.preview_url }}">查看详情</a>{% endif %}
+            </div>
+        {% empty %}
+            <div class="settings-row"><span>{% if section == 'plans' %}暂无待处理的方案{% else %}暂无操作记录{% endif %}</span></div>
+        {% endfor %}
+        </div>
+        {% if items.has_other_pages %}<nav class="as-actions">
+        {% if items.has_previous %}<a href="?page={{ items.previous_page_number }}&classroom={{ room_id }}">上一页</a>{% endif %}
+        <span>{{ items.number }} / {{ items.paginator.num_pages }}</span>
+        {% if items.has_next %}<a href="?page={{ items.next_page_number }}&classroom={{ room_id }}">下一页</a>{% endif %}
+        </nav>{% endif %}
+    {% endif %}
+</div>
+{% endblock %}

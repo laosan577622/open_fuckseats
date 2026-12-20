@@ -27,6 +27,10 @@ def payload(state):
 def save_state(progress):
     current = get_state()
     current = OnboardingState.objects.select_for_update().get(pk=current.pk)
+    if not current.seen and progress.get('finished') is True:
+        # 完成新手引导的这一版不提示导入，首次升级后再推荐。
+        from .assistant_skill import mark_seen
+        mark_seen()
     current.seen = current.seen or progress.get('finished') is True
     current.returning = current.returning or progress.get('returning') is True
     current.progress = progress

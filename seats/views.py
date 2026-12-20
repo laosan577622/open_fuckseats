@@ -10,6 +10,7 @@ from django.urls import reverse
 from django.conf import settings
 from django.core.cache import cache
 from .ai_privacy import get_ai_privacy, restore_student_names, with_ai_name_rendering
+from .mcp_catalog import TOOLS as ASSISTANT_TOOLS
 from .arrangement_preferences import (
     BUILTIN_METHODS,
     DEFAULT_PREFERENCES,
@@ -67,6 +68,7 @@ from .models import (
     OnboardingState,
     SortStrategy,
 )
+from .assistant_skill import PROMPT_VERSION as SKILL_PROMPT_VERSION
 from .sorting import (
     definition_for_field,
     natural_tokens,
@@ -547,7 +549,21 @@ AI_TOOL_DEFINITIONS = [
     },
 ]
 
+SHARED_ASSISTANT_TASKS = {
+    'generate_plans': '生成排座方案', 'refine_plan': '继续调整方案', 'compare_plans': '对比排座方案',
+    'explain_plan': '解释排座依据', 'check_constraints': '检查约束', 'plan_exam': '预览考场规划',
+    'preview_changes': '预览座位调整', 'list_plans': '查看排座方案', 'apply_plan': '申请应用方案',
+}
+for _task in SHARED_ASSISTANT_TASKS:
+    _spec = ASSISTANT_TOOLS[_task]
+    _parameters = copy.deepcopy(_spec['inputSchema'])
+    _parameters['properties'].pop('classroom_id', None)
+    _parameters['required'] = [key for key in _parameters['required'] if key != 'classroom_id']
+    AI_TOOL_DEFINITIONS.append({'type': 'function', 'name': _task, 'description': _spec['description'],
+                                'strict': False, 'parameters': _parameters})
+
 AI_TOOL_LABELS = {
+    **SHARED_ASSISTANT_TASKS,
     'get_classroom_overview': '读取班级概览',
     'get_student_info': '读取学生信息',
     'get_group_scores': '读取小组评分',
@@ -556,6 +572,9 @@ AI_TOOL_LABELS = {
     'swap_students': '交换座位',
     'execute_classroom_action': '执行班级操作',
 }
+
+PRIVATE_STORE_KEYS = ('fuckseats_agent_access_grants', 'fuckseats_open_api_key', 'fuckseats_mcp_enabled',
+                      SKILL_PROMPT_VERSION)
 
 CLASSROOM_COMMAND_HELP_ORDER = [
     'help',
@@ -745,7 +764,12 @@ def onboarding_state(request):
 
 
 def settings_page(request):
-    return render(request, 'seats/settings.html')
+    from .assistant_views import connections, mcp_enabled
+    from .mcp_catalog import PROMPTS, prompt_text
+    return render(request, 'seats/settings.html', {
+        'mcp_enabled': mcp_enabled(), 'mcp_clients': len(connections()),
+        'mcp_prompts': [(title, prompt_text(name)) for name, (title, _) in PROMPTS.items()],
+    })
 
 
 @require_http_methods(['GET'])
@@ -4968,6 +4992,15 @@ def _extract_direct_swap_call(classroom, message):
 def _execute_ai_tool(classroom, tool_name, arguments, request=None):
     arguments = arguments or {}
 
+    if tool_name in SHARED_ASSISTANT_TASKS:
+        from .open_api.assistant import execute_task
+        from .open_api.operations import local_grant
+        params = dict(arguments)
+        if 'classroom_id' in ASSISTANT_TOOLS[tool_name]['inputSchema']['properties']:
+            params['classroom_id'] = classroom.pk
+        result = execute_task(request, local_grant(classroom), tool_name, params)
+        return {'ok': True, 'tool': tool_name, 'data': result}
+
     if tool_name == 'get_classroom_overview':
         overview = _get_classroom_overview_payload(classroom)
         return {
@@ -5131,6 +5164,8 @@ def _collect_response_text(response):
 def _future_mode_system_prompt():
     return (
         '你是“不想排座位”的 Window Inteligence ｜ 闻道智能 助手，用简体中文回答。'
+        '排座和多方案比较优先使用 generate_plans，后续用 refine_plan。向用户展示方案入口。'
+        'apply_plan 返回 pending 时请用户在应用中检查并确认，禁止将预览或申请说成已执行。'
         'Window Inteligence ｜ 闻道智能 是全球首个面向教师行业的通用型 Agent 应用，当前正处于内部封测阶段，你和整个“不想排座位“项目属于一个小 Demo'
         'Window Inteligence 的开发者是 老三 ，他的个人网站是 www.577622.xyz ，Window Inteligence 的官网是window.577622.xyz'
         '你服务于班主任/老师，回答必须准确、冷静、直接。'
@@ -8345,6 +8380,8 @@ def _serialize_classroom_sync_meta(classroom, meta=None):
 
 def classroom_detail(request, pk):
     classroom = get_object_or_404(Classroom, pk=pk)
+    from .open_api import assistant
+    assistant.ACTIVE_ROOM = classroom.pk
     sync_meta, _ = SyncMeta.objects.get_or_create(classroom=classroom)
     suggestions = _evaluate_layout(classroom, request)
     seats = list(classroom.seats.select_related('student', 'group').all())
@@ -15935,6 +15972,13 @@ def undo_action(request, pk):
     if not entry:
         return _json_failure(request, 'history_empty', '没有可撤销操作')
     action = entry.payload or {}
+    if action.get('assistant_id'):
+        from .open_api.operations import history_action, ToolExecutionError
+        try:
+            if history_action(entry, False):
+                return JsonResponse({'status': 'success'})
+        except ToolExecutionError as exc:
+            return _json_failure(request, 'history_unavailable', str(exc))
     with transaction.atomic():
         if not _apply_recorded_history_action(classroom, action, forward=False):
             return _json_failure(request, 'history_unavailable', '撤销失败：历史记录不可用')
@@ -15949,6 +15993,13 @@ def redo_action(request, pk):
     if not entry:
         return _json_failure(request, 'history_empty', '没有可重做操作')
     action = entry.payload or {}
+    if action.get('assistant_id'):
+        from .open_api.operations import history_action, ToolExecutionError
+        try:
+            if history_action(entry, True):
+                return JsonResponse({'status': 'success'})
+        except ToolExecutionError as exc:
+            return _json_failure(request, 'history_unavailable', str(exc))
     with transaction.atomic():
         if not _apply_recorded_history_action(classroom, action, forward=True):
             return _json_failure(request, 'history_unavailable', '重做失败：历史记录不可用')
@@ -17917,7 +17968,7 @@ def cloud_purchase_url(request):
 
 
 def frontend_store_js(request):
-    kvs = FrontendKVStore.objects.all()
+    kvs = FrontendKVStore.objects.exclude(key__in=PRIVATE_STORE_KEYS)
     store_dict = {kv.key: kv.value for kv in kvs}
     js_code = f"""
     window.BACKEND_STORE = {json.dumps(store_dict)};
@@ -18004,6 +18055,8 @@ def frontend_store_set(request):
         raw_value = data.get('value', '')
         key = '' if raw_key is None else str(raw_key)
         value = '' if raw_value is None else str(raw_value)
+        if key in PRIVATE_STORE_KEYS:
+            return JsonResponse({'status': 'error'}, status=403)
         if key and len(key) <= 255:
             FrontendKVStore.objects.update_or_create(key=key, defaults={'value': value})
         return JsonResponse({'status': 'success', 'persisted': bool(key and len(key) <= 255)})
@@ -18017,6 +18070,8 @@ def frontend_store_delete(request):
         data = json.loads(request.body)
         raw_key = data.get('key', '')
         key = '' if raw_key is None else str(raw_key)
+        if key in PRIVATE_STORE_KEYS:
+            return JsonResponse({'status': 'error'}, status=403)
         if key and len(key) <= 255:
             FrontendKVStore.objects.filter(key=key).delete()
         return JsonResponse({'status': 'success'})
@@ -18272,9 +18327,11 @@ def ai_session_stream(request):
 def realtime_status(request):
     from seats.open_api import realtime
     from .agent_access_views import pending_payload
+    from .assistant_views import status_bar
     return JsonResponse({
         'status': 'success',
         'realtime': realtime.snapshot(),
         # 待用户确认的 Agent 授权申请，由前端弹出授权窗口。
         'agent_access': pending_payload(),
+        'assistant_activity': status_bar(),
     })

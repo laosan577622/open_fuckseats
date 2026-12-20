@@ -1,213 +1,122 @@
+"""仅接受桌面授权的本机 MCP 适配器。原始开放接口凭证不能代替客户端授权。"""
 import json
-import sys
-from urllib.parse import urlparse
+import logging
+import re
 
-from django.test import RequestFactory
-from django.contrib.sessions.backends.db import SessionStore
+from django.http import JsonResponse
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_GET, require_POST
 
-from seats.models import Classroom
-from .registry import ToolExecutionError, registry
-from .serializers import classroom_detail_payload, serialize_classroom, serialize_seat_map, serialize_student
-from . import tools as _tools  # noqa: F401 - import registers tools
+from mcp_connector import INFO, URI, dispatch, tool_result
+from seats.models import AssistantOperation as Job
+from .assistant import constraints, drafts, execute_task, layout, spaces
+from .agent_access import mcp_enabled
+from .auth import agent_access_error, agent_access_state
+from .operations import fail, job_for, require_rooms
+from .registry import ToolExecutionError
 
-
-SERVER_INSTRUCTIONS = (
-    "本系统提供教室座位管理能力。对于标注了'请先向用户口头确认'的工具，"
-    "请在调用前先询问用户的意见。你拥有全部操作权限，但请对用户的教室数据负责。"
-)
-
-
-def _mcp_request():
-    request = RequestFactory().post('/open_api/mcp')
-    request.session = SessionStore()
-    request.user = None
-    return request
+logger = logging.getLogger(__name__)
 
 
-def _json_text(data):
-    return json.dumps(data, ensure_ascii=False, indent=2)
+def resources(grant):
+    items = [('workspace', '授权工作区'), ('classrooms', '班级列表')]
+    for room in spaces(grant):
+        key = f'classrooms/{room.pk}'
+        items.append((key, room.name))
+        for part, label in [('overview', '概览'), ('layout', '布局'), ('students', '学生'),
+                            ('constraints', '约束'), ('history', '操作记录')]:
+            items.append((key + '/' + part, f'{room.name} · {label}'))
+    items.extend((f'plans/{p.pk}', p.title) for p in drafts(grant))
+    return [{'uri': URI + key, 'name': name, 'mimeType': 'application/json'} for key, name in items]
 
 
-def _result(request_id, result):
-    return {'jsonrpc': '2.0', 'id': request_id, 'result': result}
-
-
-def _error(request_id, code, message, data=None):
-    payload = {'jsonrpc': '2.0', 'id': request_id, 'error': {'code': code, 'message': str(message)}}
-    if data is not None:
-        payload['error']['data'] = data
+def read_resource(request, grant, uri):
+    if uri in (URI + 'workspace', URI + 'classrooms'):
+        return execute_task(request, grant, 'get_workspace', {})
+    if uri.startswith(URI + 'plans/'):
+        return execute_task(request, grant, 'explain_plan', {'plan_id': uri.split('/')[-1]})
+    match = re.fullmatch(r'fuckseats://classrooms/([1-9]\d{0,17})(?:/(overview|layout|seats|students|constraints|history))?', uri)
+    if not match:
+        raise ValueError('资源不存在')
+    pk, part = int(match[1]), match[2]
+    room = require_rooms(grant, [pk])[0]
+    if part in (None, 'overview', 'students'):
+        return execute_task(request, grant, 'search_students' if part == 'students' else 'get_classroom_context',
+                            {'classroom_id': pk})
+    if part == 'constraints':
+        payload = constraints(room)
+    elif part == 'history':
+        # 历史快照内部含全量学生字段；只允许读取动作元数据。
+        payload = {'entries': list(room.history_entries.order_by('-pk').values(
+            'id', 'action_type', 'is_applied', 'created_at')[:50])}
+    else:
+        payload = {'layout': layout(room)}
+    Job.objects.create(owner=grant['request_id'], client=grant['client_name'], rooms=[pk], kind='resource',
+                       title='读取' + {'constraints': '约束', 'history': '操作记录'}.get(part, '布局'),
+                       progress=100, state='done')
     return payload
 
 
-def _resource_list():
-    resources = [{
-        'uri': 'fuckseats://classrooms',
-        'name': 'classrooms',
-        'title': '所有教室',
-        'mimeType': 'application/json',
-    }]
-    for classroom in Classroom.objects.all().order_by('name', 'pk'):
-        resources.extend([
-            {
-                'uri': f'fuckseats://classrooms/{classroom.pk}',
-                'name': f'classroom-{classroom.pk}',
-                'title': classroom.name,
-                'mimeType': 'application/json',
-            },
-            {
-                'uri': f'fuckseats://classrooms/{classroom.pk}/seats',
-                'name': f'classroom-{classroom.pk}-seats',
-                'title': f'{classroom.name} 座位',
-                'mimeType': 'application/json',
-            },
-            {
-                'uri': f'fuckseats://classrooms/{classroom.pk}/students',
-                'name': f'classroom-{classroom.pk}-students',
-                'title': f'{classroom.name} 学生',
-                'mimeType': 'application/json',
-            },
-        ])
-    return resources
+def call(request, grant, method, params):
+    try:
+        if not grant or grant.get('scope') != 'mcp' or grant.get('authorization') != 'granted':
+            fail('需要在桌面授权 MCP 客户端')
+        if method == 'resources/list':
+            return {'resources': resources(grant)}
+        if method == 'resources/read':
+            uri = str(params.get('uri', ''))
+            data = read_resource(request, grant, uri)
+            return {'contents': [{'uri': uri, 'mimeType': 'application/json',
+                                  'text': json.dumps(data, ensure_ascii=False, default=str)}]}
+        if method == 'tools/call':
+            return tool_result(execute_task(request, grant, params.get('name'), params.get('arguments', {})))
+        return {'rpc_error': [-32601, '未知 MCP 方法']}
+    except (ValueError, ToolExecutionError) as exc:
+        if method.startswith('resources/'):
+            return {'rpc_error': [-32002, str(exc)]}
+        return tool_result({'code': getattr(exc, 'code', 'INVALID_INPUT'), 'error': str(exc)}, True)
+    except Exception:
+        logger.exception('MCP 任务异常')
+        return tool_result({'code': 'INTERNAL_ERROR', 'error': '处理失败，请在操作记录中核对任务状态'}, True)
 
 
-def _read_resource(uri):
-    parsed = urlparse(uri)
-    if parsed.scheme != 'fuckseats':
-        raise ValueError('不支持的资源 URI')
-    parts = [part for part in parsed.path.strip('/').split('/') if part]
-    if parsed.netloc == 'classrooms' and not parts:
-        payload = {'classrooms': [serialize_classroom(item) for item in Classroom.objects.all().order_by('name', 'pk')]}
-    elif parsed.netloc == 'classrooms' and len(parts) == 1:
-        classroom = Classroom.objects.get(pk=int(parts[0]))
-        payload = classroom_detail_payload(classroom, include_tools=False)
-    elif parsed.netloc == 'classrooms' and len(parts) == 2 and parts[1] == 'seats':
-        classroom = Classroom.objects.get(pk=int(parts[0]))
-        payload = serialize_seat_map(classroom)
-    elif parsed.netloc == 'classrooms' and len(parts) == 2 and parts[1] == 'students':
-        classroom = Classroom.objects.get(pk=int(parts[0]))
-        payload = {
-            'students': [
-                serialize_student(student, classroom)
-                for student in classroom.students.select_related('assigned_seat__group').order_by('name', 'pk')
-            ],
-        }
-    else:
-        raise ValueError('资源不存在')
-    return {
-        'contents': [{
-            'uri': uri,
-            'mimeType': 'application/json',
-            'text': _json_text(payload),
-        }],
-    }
+def handle_mcp_message(message, request=None):
+    grant = agent_access_state(request) if request is not None else None
+    mode = (grant or {}).get('policy') or {}
+    return dispatch(message, lambda method, params: call(request, grant, method, params), mode.get('mode', 'auto'))
 
 
-def handle_mcp_message(message):
-    method = message.get('method')
-    request_id = message.get('id')
-    params = message.get('params') or {}
-
-    if method == 'initialize':
-        protocol_version = params.get('protocolVersion') or '2024-11-05'
-        return _result(request_id, {
-            'protocolVersion': protocol_version,
-            'serverInfo': {
-                'name': 'fuckseats',
-                'version': '0.3.0',
-                'instructions': SERVER_INSTRUCTIONS,
-            },
-            'capabilities': {
-                'tools': {'listChanged': False},
-                'resources': {'subscribe': False, 'listChanged': False},
-            },
-        })
-
-    if method in {'notifications/initialized', 'notifications/cancelled'}:
-        return None
-
-    if method == 'tools/list':
-        return _result(request_id, {'tools': registry.mcp_schemas()})
-
-    if method == 'tools/call':
-        name = params.get('name')
-        arguments = params.get('arguments') or {}
-        try:
-            payload = registry.execute(
-                name,
-                classroom_id=arguments.get('classroom_id'),
-                arguments=arguments,
-                request=_mcp_request(),
-            )
-            return _result(request_id, {
-                'content': [{'type': 'text', 'text': _json_text(payload)}],
-                'isError': False,
-            })
-        except ToolExecutionError as exc:
-            return _result(request_id, {
-                'content': [{'type': 'text', 'text': _json_text({'status': 'error', 'error': str(exc), 'code': exc.code})}],
-                'isError': True,
-            })
-        except Exception as exc:
-            return _result(request_id, {
-                'content': [{'type': 'text', 'text': _json_text({'status': 'error', 'error': str(exc), 'code': 'INTERNAL_ERROR'})}],
-                'isError': True,
-            })
-
-    if method == 'resources/list':
-        return _result(request_id, {'resources': _resource_list()})
-
-    if method == 'resources/read':
-        try:
-            return _result(request_id, _read_resource(params.get('uri') or ''))
-        except Exception as exc:
-            return _error(request_id, -32004, str(exc))
-
-    return _error(request_id, -32601, f'未知 MCP 方法：{method}')
+def response(data, status=200):
+    return JsonResponse(data, status=status, headers={'X-FuckSeats-MCP': '2', 'Cache-Control': 'no-store'})
 
 
-def _read_content_length_message(stream):
-    headers = {}
-    while True:
-        line = stream.readline()
-        if not line:
-            return None
-        if isinstance(line, bytes):
-            line = line.decode('utf-8')
-        line = line.rstrip('\r\n')
-        if not line:
-            break
-        if ':' in line:
-            key, value = line.split(':', 1)
-            headers[key.strip().lower()] = value.strip()
-    length = int(headers.get('content-length') or 0)
-    if length <= 0:
-        return None
-    body = stream.read(length)
-    if isinstance(body, bytes):
-        body = body.decode('utf-8')
-    return json.loads(body)
+@require_GET
+def health(request):
+    return response({**INFO, 'enabled': mcp_enabled()})
 
 
-def _write_content_length_message(stream, message):
-    body = json.dumps(message, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    stream.write(f'Content-Length: {len(body)}\r\n\r\n'.encode('utf-8'))
-    stream.write(body)
-    stream.flush()
-
-
-def serve_stdio(stdin=None, stdout=None):
-    stdin = stdin or sys.stdin.buffer
-    stdout = stdout or sys.stdout.buffer
-    while True:
-        try:
-            message = _read_content_length_message(stdin)
-            if message is None:
-                break
-            response = handle_mcp_message(message)
-            if response is not None:
-                _write_content_length_message(stdout, response)
-        except KeyboardInterrupt:
-            break
-        except Exception as exc:
-            response = _error(None, -32603, str(exc))
-            _write_content_length_message(stdout, response)
+@csrf_exempt
+@require_POST
+def bridge(request):
+    if (request.META.get('REMOTE_ADDR') not in ('127.0.0.1', '::1') or request.headers.get('origin')
+            or request.headers.get('sec-fetch-site') or request.content_type != 'application/json'):
+        return response({'error': '仅允许本机连接程序'}, 403)
+    if not mcp_enabled():
+        return response({'error': '已关闭外部助手，请在高级设置中开启'}, 403)
+    grant = agent_access_state(request)
+    if not grant or grant['authorization'] != 'granted':
+        denied = agent_access_error(grant)
+        denied['X-FuckSeats-MCP'] = '2'
+        return denied
+    if grant['scope'] != 'mcp' or not grant.get('policy'):
+        return response({'error': '需要独立的 MCP 授权'}, 403)
+    try:
+        length = int(request.META.get('CONTENT_LENGTH') or 0)
+        if not 0 < length <= 8 * 1024 * 1024:
+            return response({'error': '消息长度超限'}, 413)
+        body = json.loads(request.read(length))
+        if not isinstance(body, dict) or not isinstance(body.get('params'), dict):
+            raise ValueError
+    except (ValueError, RecursionError):
+        return response({'error': '无效消息'}, 400)
+    return response(call(request, grant, str(body.get('method')), body['params']))

@@ -1,9 +1,11 @@
 from django.urls import path
 
-from . import views
+from . import views, mcp
 
 
 urlpatterns = [
+    path('mcp/health', mcp.health, name='mcp_health'),
+    path('mcp', mcp.bridge, name='mcp_bridge'),
     path('', views.discovery, name='open_api_discovery'),
     path('access/authorize', views.request_agent_access, name='open_api_request_agent_access'),
     path('access/request', views.request_read_access, name='open_api_request_read_access'),

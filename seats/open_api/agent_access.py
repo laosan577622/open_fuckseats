@@ -18,9 +18,32 @@ from .shared_state import load_json_state, save_json_state
 
 
 AGENT_TOKEN_PREFIX = 'fks-agent-'
-AGENT_SCOPES = ('read', 'full')
+AGENT_SCOPES = ('read', 'full', 'mcp')
+MCP_FIELDS = ('name', 'student_id', 'score', 'custom_data', 'gender')
+
+
+def normalize_policy(policy):
+    if not isinstance(policy, dict) or policy.get('mode') not in ('read', 'plan', 'confirm', 'auto'):
+        raise ValueError('请选择访问权限')
+    rooms = policy.get('classrooms')
+    fields = policy.get('fields', [])
+    if rooms is not None and (not isinstance(rooms, list) or not rooms or
+                              any(type(pk) != int or pk <= 0 for pk in rooms)):
+        raise ValueError('请至少选择一个班级')
+    if not isinstance(fields, list) or any(k not in MCP_FIELDS for k in fields):
+        raise ValueError('资料权限无效')
+    return {'mode': policy['mode'], 'classrooms': rooms, 'fields': sorted(set(fields))}
+
 AGENT_DURATIONS = {'session': None, '30d': 30 * 24 * 3600, 'forever': None}
 GRANT_STORE_KEY = 'fuckseats_agent_access_grants'
+MCP_SWITCH = 'fuckseats_mcp_enabled'
+
+
+def mcp_enabled():
+    from seats.models import FrontendKVStore
+    return not FrontendKVStore.objects.filter(key=MCP_SWITCH, value='0').exists()
+
+
 PENDING_SECONDS = 300
 MAX_PENDING_REQUESTS = 6
 MAX_TRACKED_REQUESTS = 128
@@ -123,6 +146,7 @@ class AgentAccessBroker:
             'requested_scope': state.get('requested_scope', state.get('scope')),
             'authorization': state['authorization'],
             'scope': state['scope'],
+            'policy': state.get('policy'),
             'duration': state.get('duration'),
             'granted_at': _iso(state.get('granted_at')),
             'expires_at': _iso(state.get('expires_at')),
@@ -135,6 +159,7 @@ class AgentAccessBroker:
             'client_name': grant.get('client_name', ''),
             'authorization': 'granted',
             'scope': grant['scope'],
+            'policy': grant.get('policy'),
             'duration': grant.get('duration', 'forever'),
             'granted_at': grant.get('granted_at'),
             'expires_at': grant.get('expires_at'),
@@ -145,7 +170,7 @@ class AgentAccessBroker:
         reason = _clean_text(reason, limit=200, label='申请说明')
         scope = str(scope or 'full').strip().lower()
         if scope not in AGENT_SCOPES:
-            raise ValueError('scope 只能是 read 或 full')
+            raise ValueError('scope 只能是 read、full 或 mcp')
         token = AGENT_TOKEN_PREFIX + secrets.token_urlsafe(32)
         with self._lock:
             self._expire_locked()
@@ -179,11 +204,11 @@ class AgentAccessBroker:
                 if state['authorization'] == 'pending'
             ]
 
-    def decide(self, request_id, decision, duration='session'):
+    def decide(self, request_id, decision, duration='session', policy=None):
         decision = str(decision or '').strip().lower()
         duration = str(duration or 'session').strip().lower()
         if decision not in ('deny', *AGENT_SCOPES):
-            raise ValueError('decision 只能是 deny、read 或 full')
+            raise ValueError('无效的访问决定')
         if duration not in AGENT_DURATIONS:
             raise ValueError('duration 只能是 session、30d 或 forever')
         with self._lock:
@@ -194,6 +219,12 @@ class AgentAccessBroker:
             token_hash, state = entry
             if state['authorization'] != 'pending':
                 raise LookupError('授权申请已处理或已过期')
+            if decision != 'deny' and (decision == 'mcp' or state['requested_scope'] == 'mcp'):
+                if decision != state['requested_scope']:
+                    raise ValueError('MCP 授权不能转换为开放接口权限')
+                policy = normalize_policy(policy)
+            else:
+                policy = None
             if decision == 'full' and state['requested_scope'] != 'full':
                 raise ValueError('不能授予超出申请范围的权限')
             if decision == 'deny':
@@ -206,12 +237,12 @@ class AgentAccessBroker:
                 if len(grants) >= MAX_PERSISTENT_GRANTS:
                     raise OverflowError('长期授权的程序过多，请先在设置中撤销不再使用的授权')
                 grants.append({
-                    'id': state['id'], 'client_name': state['client_name'], 'scope': decision,
+                    'id': state['id'], 'client_name': state['client_name'], 'scope': decision, 'policy': policy,
                     'duration': duration, 'token_hash': token_hash, 'granted_at': now, 'expires_at': expires_at,
                 })
                 if not self._store.save(grants):
                     raise RuntimeError('长期授权保存失败，请重试或改为仅本次运行')
-            state.update(authorization='granted', scope=decision, duration=duration,
+            state.update(authorization='granted', scope=decision, policy=policy, duration=duration,
                          granted_at=now, expires_at=expires_at)
             return self._public(state)
 
@@ -242,6 +273,23 @@ class AgentAccessBroker:
                 if state['authorization'] == 'granted' and state['duration'] == 'session'
             ]
             return sorted(stored + session, key=lambda item: item['granted_at'] or '', reverse=True)
+
+    def change_policy(self, grant_id, policy):
+        policy = normalize_policy(policy)
+        with self._lock:
+            rows = self._stored_grants()
+            for row in rows:
+                if row['id'] == grant_id and row['scope'] == 'mcp':
+                    row['policy'] = policy
+                    if not self._store.save(rows):
+                        raise RuntimeError('权限保存失败')
+                    return
+            for row in self._requests.values():
+                if (row['id'] == grant_id and row['scope'] == 'mcp' and
+                        row['authorization'] == 'granted' and row['duration'] == 'session'):
+                    row['policy'] = policy
+                    return
+            raise LookupError('授权不存在或已失效')
 
     def revoke(self, grant_id):
         with self._lock:

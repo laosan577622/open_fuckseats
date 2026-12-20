@@ -1,0 +1,20 @@
+{% load static %}
+<dialog id="skill-dialog" class="skill-dialog" aria-labelledby="skill-title" aria-describedby="skill-description skill-note">
+    <img class="skill-art" src="{% static 'img/skill-illustration.webp' %}?v=1" width="440" height="176" alt="">
+    <button type="button" class="skill-close" aria-label="关闭" id="skill-close">
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+    </button>
+    <div class="skill-copy" aria-live="polite">
+        <h2 id="skill-title" tabindex="-1" autofocus>让 AI 学会排座位</h2>
+        <p id="skill-description"></p>
+        <p id="skill-example">“保留第一排，帮我排出三套方案。”</p>
+        <p id="skill-note"></p>
+        <details id="skill-backup" hidden><summary>查看备份位置</summary><p data-brand-about></p></details>
+    </div>
+    <div class="skill-actions">
+        <button class="btn btn-secondary" type="button" id="skill-later">暂不添加</button>
+        <button class="btn btn-primary" type="button" id="skill-accept">一键添加</button>
+    </div>
+</dialog>

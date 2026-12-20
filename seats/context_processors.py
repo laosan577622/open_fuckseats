@@ -24,6 +24,12 @@ def app_runtime(request):
         "is_onboarding": request.path == "/welcome/",
         "wendao_ai_url": getattr(settings, "WENDAO_AI_URL", "https://ai.577622.xyz"),
     }
+    if request.path in ('/', '/settings/'):
+        from . import assistant_skill
+        if request.path == '/settings/' or (
+            ctx['onboarding_bootstrap']['seen'] and assistant_skill.prompt_due(ctx['app_runtime']['version'])
+        ):
+            ctx['skill_dialog'] = assistant_skill.bundled()
     return ctx
 
 

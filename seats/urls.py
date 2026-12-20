@@ -1,9 +1,12 @@
 from django.urls import include, path, re_path
 from . import views, wendao
-from . import agent_access_views, exam_views, drop_views
+from . import agent_access_views, assistant_views, exam_views, drop_views
 from .client_control import feature_gate
 
 urlpatterns = [
+    path('assistants/<slug:section>/', assistant_views.page, name='assistant_page'),
+    path('assistants/<slug:section>/<str:key>/', assistant_views.page, name='assistant_detail'),
+    path('api/assistants/action/', assistant_views.action, name='assistant_action'),
     path('classroom/<int:pk>/exam/', exam_views.setup, name='exam_setup'),
     path('classroom/<int:pk>/exam/doors/', exam_views.doors, name='exam_doors'),
     path('classroom/<int:pk>/exam/generate/', exam_views.generate, name='exam_generate'),
