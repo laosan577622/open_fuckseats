@@ -152,7 +152,25 @@ class Bridge:
         except Exception:
             print('系统凭据库不可用，本次连接仅在进程内保留授权', file=sys.stderr)
 
+    def probe(self, path, body=None):
+        # 客户端会在后台反复刷新列表。只复用已有授权，不启动桌面端或弹出授权申请。
+        try:
+            if not ready(launch=False).get('enabled'):
+                return {}
+            token = self.token or self.vault('get_password')
+            if token:
+                status, data = local(path, body, token=token, timeout=2)
+                if status == 200:
+                    return data
+        except (OSError, ValueError, http.client.HTTPException):
+            # 刷新期间桌面端可能已经退出。
+            pass
+        return {}
+
     def __call__(self, method, params):
+        if method == 'resources/list':
+            return self.probe('mcp', {'method': method, 'params': params}) or {'resources': []}
+
         ready()
         if not self.token:
             self.token = self.vault('get_password')
@@ -205,9 +223,10 @@ def serve_stdio(stdin=None, stdout=None, client='MCP 客户端', call=None, adva
             if len(line) > MAX_INPUT:
                 return
             message = json.loads(line)
-            if isinstance(message, dict) and message.get('method') == 'tools/list' and getattr(call, 'token', None):
-                status, current = local('access/status', token=call.token, timeout=2)
-                if status == 200 and current.get('policy'):
+            if (isinstance(message, dict) and message.get('method') == 'tools/list'
+                    and isinstance(call, Bridge) and call.token):
+                current = call.probe('access/status')
+                if current.get('policy'):
                     call.mode = current['policy']['mode']
             response = dispatch(message, call, getattr(call, 'mode', 'auto'), advanced)
         except (UnicodeError, ValueError, RecursionError):
