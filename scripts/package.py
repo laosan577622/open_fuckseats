@@ -133,9 +133,9 @@ WINDOWS_COPY_METADATA = (
     'pythonnet',
 )
 
-EXCLUDED_MODULES = (
-    'website',
-)
+# CVE-2026-137940：桌面端和连接器均不使用 Pillow 的图像算术模块。
+EXCLUDED_PIL_MODULES = ('PIL.ImageMath', 'PIL._imagingmath')
+EXCLUDED_MODULES = ('website', *EXCLUDED_PIL_MODULES)
 
 UNWANTED_PROJECT_BACKEND_PATHS = (
     os.path.join('FuckSeats', 'backend'),
@@ -289,6 +289,29 @@ def _compile_staged_app_code(stage_dir):
     return compiled
 
 
+def _reject_image_math(entries):
+    # 兼顾 PYZ 中的模块名、单文件归档中的路径，以及带平台后缀的 .pyd / .so。
+    blocked = {name.split('.')[-1].casefold() for name in EXCLUDED_PIL_MODULES}
+    for entry in entries:
+        parts = entry.replace('\\', '.').replace('/', '.').casefold().split('.')
+        if not blocked.isdisjoint(parts):
+            raise RuntimeError(f'安装包包含已排除的 Pillow ImageMath 模块：{entry}')
+
+
+def _app_executable(app_path):
+    if app_path.endswith('.app'):
+        return os.path.join(app_path, 'Contents', 'MacOS', 'FuckSeats')
+    return app_path
+
+
+def _verify_executable_modules(app_path, mcp_binary):
+    from PyInstaller.archive.readers import pkg_archive_contents
+
+    for binary in (_app_executable(app_path), mcp_binary):
+        _reject_image_math(pkg_archive_contents(binary, recursive=True))
+        print(f'已确认 {os.path.basename(binary)} 归档不含 Pillow ImageMath', flush=True)
+
+
 def _verify_compiled_app_payload(dist_dir):
     plaintext = []
     required_bytecode = {'seats/views.pyc', 'config/settings.pyc'}
@@ -297,6 +320,7 @@ def _verify_compiled_app_payload(dist_dir):
         if name.endswith('.py')
     }
     for directory, _, files in os.walk(dist_dir):
+        _reject_image_math(files)
         parts = os.path.relpath(directory, dist_dir).split(os.sep)
         core_package = any(part in {'seats', 'config', 'plugin_core'} for part in parts)
         for filename in files:
@@ -325,9 +349,7 @@ def _verify_frozen_startup(app_path, *, windows_profile=None, expected_classroom
     with socket.socket() as connection:
         if connection.connect_ex(('127.0.0.1', 23948)) == 0:
             raise RuntimeError('23948 端口已占用，无法执行隔离成品验证')
-    executable = os.path.abspath(app_path)
-    if executable.endswith('.app'):
-        executable = os.path.join(executable, 'Contents', 'MacOS', 'FuckSeats')
+    executable = _app_executable(os.path.abspath(app_path))
     with tempfile.TemporaryDirectory(prefix='fuckseats-package-check-') as directory:
         api_key = secrets.token_hex(24)
         env = {
@@ -475,16 +497,19 @@ def _package_mcp(base_dir, dist_dir, build_dir):
     """图形主程序没有标准流，另行打包控制台入口并验证协议。"""
     destination = _build_output_path(dist_dir)
     bin_dir = os.path.join(destination, 'Contents', 'MacOS') if _is_macos() else os.path.dirname(destination)
-    subprocess.check_call([
+    command = [
         sys.executable, '-m', 'PyInstaller', '--onefile', '--console', '--noconfirm',
         '--name', 'FuckSeatsMCP', '--distpath', bin_dir, '--specpath', build_dir, '--workpath', build_dir,
-        '--collect-submodules', 'keyring.backends', os.path.join(base_dir, 'mcp_connector.py'),
-    ], cwd=base_dir)
+        '--collect-submodules', 'keyring.backends',
+    ]
+    _extend_option_pairs(command, '--exclude-module', EXCLUDED_PIL_MODULES)
+    subprocess.check_call([*command, os.path.join(base_dir, 'mcp_connector.py')], cwd=base_dir)
     binary = os.path.join(bin_dir, 'FuckSeatsMCP.exe' if _is_windows() else 'FuckSeatsMCP')
     probe = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'
     answer = subprocess.check_output([binary], input=probe, timeout=45)
     if not any(x['name'] == 'generate_plans' for x in json.loads(answer)['result']['tools']):
         raise RuntimeError('MCP 连接程序校验失败')
+    return binary
 
 
 def main():
@@ -570,7 +595,8 @@ def main():
 
     try:
         subprocess.check_call(cmd, cwd=BASE_DIR)
-        _package_mcp(BASE_DIR, DIST_DIR, BUILD_DIR)
+        mcp_binary = _package_mcp(BASE_DIR, DIST_DIR, BUILD_DIR)
+        _verify_executable_modules(_build_output_path(DIST_DIR), mcp_binary)
         removed_unwanted_dirs = _remove_project_backend_payload(DIST_DIR)
         removed_db_files = _remove_embedded_databases(DIST_DIR)
         _verify_compiled_app_payload(DIST_DIR)
