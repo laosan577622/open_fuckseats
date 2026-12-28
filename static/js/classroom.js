@@ -128,8 +128,6 @@ document.addEventListener('DOMContentLoaded', () => {
     const unseatedSearch = document.getElementById('unseatedSearch');
     const groupBaseUrl = createGroupForm ? createGroupForm.action.replace(/group\/create\/?$/, 'group/') : '';
     const seatStage = document.querySelector('.seat-stage');
-    const seatGrid = document.getElementById('seat-grid-container');
-    const seatSidePanel = document.querySelector('.side-panel');
     const unseatedList = document.querySelector('.unseated-list');
     const unseatedCount = document.getElementById('unseatedCount');
     const statusbarSeated = document.getElementById('classroom-seated-status');
@@ -192,41 +190,6 @@ document.addEventListener('DOMContentLoaded', () => {
         'ontouchstart' in window
     );
 
-    // 参考图的座位格保持固定视觉比例；当真实班级列数更多时，按可用舞台宽度
-    // 等比收紧格子，避免最后一列被右侧详情栏裁掉，同时不改变布局数据。
-    const syncDesktopSeatDensity = () => {
-        if (!seatStage || !seatGrid) return;
-        const platform = document.body.dataset.appPlatform || '';
-        const isDesktop = window.matchMedia && window.matchMedia('(min-width: 1101px)').matches;
-        const isMacDesktop = platform === 'macos'
-            && document.body.dataset.appShell === 'webview'
-            && window.innerWidth >= 761;
-        if (!isDesktop && !isMacDesktop) {
-            root.style.removeProperty('--seat-density-scale');
-            root.removeAttribute('data-dense-layout');
-            return;
-        }
-
-        root.style.setProperty('--seat-density-scale', '1');
-        const stageRect = seatStage.getBoundingClientRect();
-        const panelRect = seatSidePanel?.getBoundingClientRect();
-        const visibleStageWidth = platform === 'windows' && panelRect && panelRect.left > stageRect.left
-            ? panelRect.left - stageRect.left
-            : seatStage.clientWidth;
-        const availableWidth = Math.max(0, visibleStageWidth - 56);
-        const contentWidth = seatGrid.scrollWidth;
-        // Windows/网页端在窄窗口中保留稍大的格子，优先让文字与座位保持
-        // 可读比例；超出舞台的部分交给座位区自身横向滚动，不再把格子压成小方块。
-        const minimumScale = (platform === 'windows' || platform === 'macos') ? 0.68 : 0.56;
-        const scale = contentWidth > availableWidth
-            ? Math.max(minimumScale, Math.min(1, availableWidth / contentWidth))
-            : 1;
-        root.style.setProperty('--seat-density-scale', scale.toFixed(3));
-        root.dataset.denseLayout = scale < 0.999 ? '1' : '0';
-    };
-
-    syncDesktopSeatDensity();
-    window.addEventListener('resize', syncDesktopSeatDensity, { passive: true });
     const markNextTouchClickSuppressed = () => {
         suppressNextTouchClick = true;
         window.setTimeout(() => {

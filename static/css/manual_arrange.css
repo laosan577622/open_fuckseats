@@ -1,0 +1,182 @@
+.manual-actions {
+    overflow-x: auto;
+}
+.manual-actions .btn,
+#manual-remove {
+    flex: none;
+}
+#manual-arrange [hidden] {
+    display: none !important;
+}
+#manual-arrange .seat-stage {
+    min-width: 0;
+    overflow: auto;
+}
+#manual-arrange #seat-grid-container {
+    width: max-content;
+    margin: auto;
+    /* 本页没有门的编辑按钮，不占用左右操作区。 */
+    padding-inline: 0;
+}
+#manual-arrange .seat {
+    padding: 0;
+    font-family: inherit;
+}
+#manual-arrange .seat:not(.cell-seat) {
+    cursor: default;
+}
+body[data-app-platform="windows"] #manual-arrange .seat.cell-aisle {
+    width: calc(100px * var(--seat-density-scale, 1));
+    flex-basis: calc(100px * var(--seat-density-scale, 1));
+}
+#manual-arrange .seat-content {
+    pointer-events: none;
+}
+#manual-arrange .seat-content:not(:has(+ .seat-group-tag)) {
+    padding-bottom: 8px;
+}
+#manual-arrange .seat.occupied {
+    cursor: grab;
+    touch-action: none;
+}
+#manual-arrange .side-panel {
+    padding: 0;
+    min-height: 0;
+    overflow: hidden;
+}
+#manual-arrange .side-panel.drag-target {
+    outline: 2px solid var(--brand);
+    outline-offset: -3px;
+}
+.manual-roster {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    height: 100%;
+    gap: 12px;
+    padding: 16px;
+    box-sizing: border-box;
+}
+.manual-roster h3 {
+    margin: 0;
+    white-space: nowrap;
+}
+.manual-roster .panel-header {
+    flex-direction: row;
+    align-items: center;
+}
+.manual-roster :is(input, select) {
+    min-width: 0;
+    flex: none;
+    height: var(--app-control, 32px);
+    padding: 0 12px;
+    color: var(--ink);
+    background-color: var(--fill-control);
+    border: 0;
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+}
+#manual-sort {
+    width: auto;
+    max-width: 58%;
+    padding-right: 28px;
+}
+.manual-guide {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: var(--app-control, 32px);
+}
+#manual-error {
+    color: var(--danger-text, #c43131);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+}
+#manual-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+#manual-list .unseated-item {
+    flex: none;
+    width: 100%;
+    border: 0;
+    gap: 12px;
+    color: var(--ink);
+    text-align: left;
+    font: inherit;
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
+    touch-action: pan-y;
+    user-select: none;
+}
+#manual-list .unseated-name {
+    flex: 1;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+#manual-list .unseated-info {
+    display: block;
+    font-weight: 400;
+}
+#manual-list .manual-score {
+    color: var(--ink-secondary);
+    font-size: 13px;
+    touch-action: none;
+}
+#manual-arrange button:focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: -2px;
+}
+@media (max-width: 1100px) {
+    /* 两个区域各自滚动，窄窗口也能同时看到名单和目标座位。 */
+    #manual-arrange.classroom-layout {
+        position: fixed;
+        inset: var(--header-height) 0 var(--cw-status-h);
+        grid-template-columns: minmax(0, 1fr) 300px !important;
+        grid-template-rows: minmax(0, 1fr);
+        height: auto !important;
+        min-height: 0 !important;
+        margin: 0;
+        padding: 0 !important;
+        gap: 0;
+    }
+    #manual-arrange .side-panel {
+        position: static !important;
+        width: auto !important;
+        min-width: 0;
+    }
+    #manual-arrange .zoom-controls {
+        left: 16px !important;
+        right: auto !important;
+    }
+}
+@media (max-width: 699px) {
+    .manual-actions .manual-clear-detail {
+        display: none;
+    }
+    #manual-arrange.classroom-layout {
+        grid-template-columns: minmax(0, 1fr) !important;
+        grid-template-rows: minmax(0, 1fr) minmax(0, 46%);
+    }
+    #manual-arrange .zoom-controls {
+        bottom: auto !important;
+        top: calc(var(--header-height) + 8px);
+    }
+    #manual-arrange .seat-grid {
+        padding-top: 52px !important;
+    }
+    .manual-roster {
+        gap: 8px;
+        padding-block: 8px;
+    }
+}
+@media (max-height: 520px) {
+    #manual-arrange .manual-roster {
+        overflow-y: auto;
+    }
+    #manual-list { min-height: 120px; }
+}

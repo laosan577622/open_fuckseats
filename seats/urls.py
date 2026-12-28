@@ -126,6 +126,7 @@ urlpatterns = [
     path('classroom/<int:pk>/constraint/<int:constraint_id>/toggle/', views.toggle_constraint, name='toggle_constraint'),
     path('classroom/<int:pk>/constraint/<int:constraint_id>/delete/', views.delete_constraint, name='delete_constraint'),
     path('classroom/<int:pk>/arrange/', views.auto_arrange_seats, name='auto_arrange_seats'),
+    path('classroom/<int:pk>/arrange/manual/', views.manual_arrange, name='manual_arrange'),
     path('classroom/<int:pk>/layout/save/', views.save_layout_snapshot, name='save_layout_snapshot'),
     path('classroom/<int:pk>/layout/<int:snapshot_id>/load/', views.load_layout_snapshot, name='load_layout_snapshot'),
     path('classroom/<int:pk>/layout/<int:snapshot_id>/delete/', views.delete_layout_snapshot, name='delete_layout_snapshot'),

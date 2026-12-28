@@ -9303,6 +9303,81 @@ def classroom_state(request, pk):
     })
 
 
+@require_http_methods(['GET', 'POST'])
+@transaction.atomic
+def manual_arrange(request, pk):
+    """在浏览器内从空座开始，确认后一次替换本班的入座关系。"""
+    classroom = get_object_or_404(Classroom, pk=pk)
+    seats = list(classroom.seats.select_related('group').order_by('row', 'col'))
+    students = list(classroom.students.order_by('pk').values('id', 'name', 'student_id', 'score'))
+    # 包含未入座学生，其他窗口改过名单、分数、座位或小组时不能覆盖。
+    baseline = [classroom.pk, classroom.rows, classroom.cols, students, [
+        (s.pk, s.row, s.col, s.cell_type, s.student_id, s.group_id) for s in seats
+    ]]
+    revision = hashlib.sha256(json.dumps(baseline).encode()).hexdigest()
+    desks = {s.pk: s for s in seats if s.cell_type == SeatCellType.SEAT}
+
+    if request.method == 'GET':
+        from .exam_views import active_exam
+        exam = active_exam(classroom, seats, classroom.layout_snapshots.only('name'))
+        if exam:
+            for seat in desks.values():
+                seat.exam_number = exam['numbers'].get((seat.row, seat.col), '')
+        fixed = {rule.student_id: (rule.row, rule.col) for rule in classroom.constraints.filter(
+            enabled=True, constraint_type=SeatConstraint.ConstraintType.MUST_SEAT)}
+        for student in students:
+            student['fixed'] = fixed.get(student['id'])
+        seat_map = _build_seat_map(seats)
+        return render(request, 'seats/manual_arrange.html', {
+            'classroom': classroom,
+            'seat_grid': [[seat_map.get((r, c)) for c in range(1, classroom.cols + 1)]
+                          for r in range(1, classroom.rows + 1)],
+            'students': students,
+            'desk_count': len(desks),
+            'revision': revision,
+        })
+
+    try:
+        data = json.loads(request.body)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get('assignments'), list):
+        return _json_failure(request, 'manual_invalid_input', '请提交完整的手动重排结果')
+    if data.get('revision') != revision:
+        return _json_failure(request, 'manual_stale', '名单或座位已发生变化，请重新打开手动重排。', status=409)
+
+    remaining = {student['id'] for student in students}
+    placements = {}
+    for item in data['assignments']:
+        seat_id = item.get('seat_id') if isinstance(item, dict) else None
+        student_id = item.get('student_id') if isinstance(item, dict) else None
+        if type(seat_id) is not int or seat_id not in desks or seat_id in placements:
+            return _json_failure(request, 'manual_invalid_seat', '座位不可用或重复分配')
+        if type(student_id) is not int or student_id not in remaining:
+            return _json_failure(request, 'manual_invalid_student', '学生不属于本班或重复入座')
+        placements[seat_id] = student_id
+        remaining.remove(student_id)
+    if remaining and data.get('confirm_unseated') is not True:
+        return _json_failure(request, 'manual_unseated', f'请确认保留 {len(remaining)} 名未入座学生')
+
+    changed = [s for s in desks.values() if s.student_id != placements.get(s.pk)]
+    if changed:
+        before_state = _capture_history_state(classroom)
+        # 先解除旧关系，避免交换时触发学生与座位的一对一约束。小组始终留在原桌。
+        classroom.seats.filter(pk__in=[s.pk for s in changed]).update(student=None)
+        for seat in changed:
+            seat.student_id = placements.get(seat.pk)
+        Seat.objects.bulk_update([s for s in changed if s.student_id], ['student'])
+        # 仅校验，不调用自动修正，避免意外改变用户指定的位置。
+        issues = _constraint_issues(classroom) + tag_rule_issue_messages(classroom)
+        if issues:
+            transaction.set_rollback(True)
+            return _json_failure(request, 'manual_conflict', _format_issues_preview(issues))
+        _normalize_group_leaders(classroom)
+        _push_snapshot_action(request, classroom, before_state, 'manual_arrange')
+    return JsonResponse({'status': 'success'})
+
+
 def layout_editor(request, pk):
     classroom = get_object_or_404(Classroom, pk=pk)
     seats = list(classroom.seats.select_related('student').all())

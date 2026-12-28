@@ -1,0 +1,98 @@
+{% extends 'base.html' %}
+{% load static %}
+
+{% block title %}{{ classroom.name }} - 手动重排{% endblock %}
+{% block body_class %}classroom-detail-body manual-arrange-body{% endblock %}
+{% block back_href %}{% url 'classroom_detail' classroom.pk %}?cloud_sync=return{% endblock %}
+{% block back_label %}返回班级{% endblock %}
+{% block titlebar_title %}
+<div class="classroom-titlebar-meta"><strong>{{ classroom.name }}</strong><small>手动重排</small></div>
+{% endblock %}
+{% block extra_head %}
+<link rel="stylesheet" href="{% static 'css/classroom-doors.css' %}?v=5">
+<link rel="stylesheet" href="{% static 'css/classroom-workspace.css' %}?v=3.6">
+<link rel="stylesheet" href="{% static 'css/manual_arrange.css' %}?v=1">
+{% endblock %}
+
+{% block actions %}
+<div class="context-toolbar-row manual-actions">
+    <button type="button" class="btn btn-primary" id="manual-apply" disabled>应用重排</button>
+    <button type="button" class="btn btn-secondary" id="manual-undo" disabled>撤销</button>
+    <button type="button" class="btn btn-secondary" id="manual-redo" disabled>重做</button>
+    <button type="button" class="btn btn-secondary" id="manual-clear" disabled><span>清空<span class="manual-clear-detail">草稿</span></span></button>
+</div>
+{% endblock %}
+
+{% block content %}
+<div class="classroom-layout" id="manual-arrange" data-revision="{{ revision }}" data-csrf="{{ csrf_token }}"
+     data-save-url="{% url 'manual_arrange' classroom.pk %}">
+    <div class="zoom-controls">
+        <button type="button" class="zoom-btn" onclick="zoomOut()" aria-label="缩小">−</button>
+        <span id="zoom-level">100%</span>
+        <button type="button" class="zoom-btn" onclick="zoomIn()" aria-label="放大">+</button>
+    </div>
+    <section class="seat-stage" aria-label="重排草稿">
+        <div class="seat-grid" id="seat-grid-container">
+            {% for row in seat_grid %}
+            <div class="seat-row">
+                {% for seat in row %}
+                {% if seat.cell_type == 'seat' %}
+                <button type="button" class="seat cell-seat" data-seat-id="{{ seat.pk }}"
+                        data-label="第{{ seat.row }}排第{{ seat.col }}列" data-coord="{{ seat.row }}-{{ seat.col }}"
+                        aria-label="第{{ seat.row }}排第{{ seat.col }}列 空座"
+                        {% if seat.exam_number %}data-exam-number="{{ seat.exam_number }}"{% endif %}>
+                    {% if seat.exam_number %}<span class="seat-exam-number">{{ seat.exam_number }}</span>{% endif %}
+                    <span class="seat-content">
+                        <span class="seat-name"></span>
+                        <span class="seat-info">{{ seat.row }}-{{ seat.col }}</span>
+                    </span>
+                    {% if seat.group %}<span class="seat-group-tag">{{ seat.group.name }}</span>{% endif %}
+                </button>
+                {% elif seat %}
+                <div class="seat cell-{{ seat.cell_type }}">
+                    <span class="seat-placeholder">{{ seat.get_cell_type_display }}</span>
+                </div>
+                {% else %}
+                <div class="seat cell-missing" aria-hidden="true"></div>
+                {% endif %}
+                {% endfor %}
+            </div>
+            {% endfor %}
+        </div>
+    </section>
+
+    <aside class="side-panel" aria-label="未入座学生">
+        <div class="manual-roster">
+            <div class="panel-header">
+                <h3>未入座 <span id="manual-count" class="student-list-count">{{ students|length }} 人</span></h3>
+                <select id="manual-sort" aria-label="名单排序">
+                    <option value="desc">成绩从高到低</option>
+                    <option value="asc">成绩从低到高</option>
+                    <option value="number">按学号</option>
+                    <option value="name">按姓名</option>
+                    <option value="original">按录入顺序</option>
+                </select>
+            </div>
+            <input type="search" id="manual-search" placeholder="搜索姓名或学号" aria-label="搜索姓名或学号" autocomplete="off">
+            <div class="manual-guide">
+                <span class="panel-note" id="manual-hint" aria-live="polite"></span>
+                <button type="button" class="btn btn-secondary" id="manual-remove" hidden>移回名单</button>
+            </div>
+            <div id="manual-error" role="alert" hidden></div>
+            <div class="unseated-list" id="manual-list"></div>
+            <div class="empty-hint" id="manual-empty" hidden></div>
+        </div>
+    </aside>
+    <footer class="classroom-statusbar">
+        <span id="manual-progress" role="status"></span>
+        <span>可用座位 {{ desk_count }}</span>
+        <span class="classroom-status-spacer"></span>
+        <span>草稿仅在本页保留，应用后可在班级页撤销</span>
+    </footer>
+</div>
+{{ students|json_script:"manual-students" }}
+{% endblock %}
+{% block extra_scripts %}
+<script src="{% static 'js/classroom-stage.js' %}?v=2"></script>
+<script src="{% static 'js/manual_arrange.js' %}?v=1"></script>
+{% endblock %}

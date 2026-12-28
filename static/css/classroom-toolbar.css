@@ -123,6 +123,8 @@
 :root body.classroom-detail-body[data-app-shell][data-app-platform] .arrange-method-menu {
     top: calc(100% + 8px);
     width: 224px;
+    max-height: calc(100vh - var(--header-height) - 16px);
+    overflow-y: auto;
     padding: 4px;
     border: 0;
     border-radius: var(--radius-md);
@@ -133,7 +135,7 @@
     transform-origin: top left;
     animation: cw-menu-in var(--duration-spring) var(--ease-spring-soft) backwards;
 }
-:root body.classroom-detail-body[data-app-shell][data-app-platform] .arrange-method-menu button {
+:root body.classroom-detail-body[data-app-shell][data-app-platform] .arrange-method-menu :is(button, a) {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -143,7 +145,7 @@
     color: var(--ink);
     font-size: 14px;
 }
-:root body.classroom-detail-body[data-app-shell][data-app-platform] .arrange-method-menu button:hover {
+:root body.classroom-detail-body[data-app-shell][data-app-platform] .arrange-method-menu :is(button, a):hover {
     background: var(--fill-hover);
     color: var(--ink);
 }

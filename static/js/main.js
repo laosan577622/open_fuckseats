@@ -142,6 +142,7 @@ document.addEventListener('DOMContentLoaded', () => {
         ],
         arrange: [
             ['自动排座', '#btn-auto-arrange'],
+            ['手动重排', '#btn-manual-arrange'],
             ['自定义策略设置', '#classroom-custom-sort-link'],
             ['约束管理', '[data-tab="constraints"]'],
             ['排座偏好', '[data-settings-nav="arrange"]'],

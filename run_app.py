@@ -300,7 +300,8 @@ def _build_macos_menu(window_ref, context='classroom'):
             menu_action('收起或展开侧栏', '#btn-toggle-side-panel'),
         ]),
         menu_group('排座', [
-            menu_action('自动排座', '#btn-auto-arrange'), menu_action('自定义策略设置', '#classroom-custom-sort-link'),
+            menu_action('自动排座', '#btn-auto-arrange'), menu_action('手动重排', '#btn-manual-arrange'),
+            menu_action('自定义策略设置', '#classroom-custom-sort-link'),
             menu_action('约束设置', '[data-tab="constraints"]'),
         ]),
         menu_group('变换', [
